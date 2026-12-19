@@ -1,8 +1,32 @@
+<div align="center">
+
 # pwsh-profile
 
-把本机 PowerShell 7 的使用习惯打包成可移植配置，在新主机上一条命令完成部署。
+**把本机 PowerShell 7 的使用习惯打包成可移植配置，在新主机上一条命令完成部署。**
 
-**版本：1.4.1** · 作者：GitHub Quiet-zh
+[![Author](https://img.shields.io/badge/Author-GitHub_Quiet--zh-ff69b4?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Quiet-zh)
+[![Version](https://img.shields.io/badge/Version-1.4.2-2ea44f?style=for-the-badge)](https://github.com/Quiet-zh/pwsh-profile)
+[![PowerShell](https://img.shields.io/badge/PowerShell-7-5391FE?style=for-the-badge&logo=powershell&logoColor=white)](https://github.com/PowerShell/PowerShell)
+
+</div>
+
+## 目录
+
+1. [运行效果预览](#运行效果预览)
+2. [包含什么](#包含什么)
+3. [一键安装（推荐）](#一键安装推荐)
+4. [冗余与失败处理](#冗余与失败处理)
+5. [上传到仓库](#上传到仓库)
+6. [文件说明](#文件说明)
+7. [作者](#作者)
+
+## 运行效果预览
+
+![pwsh 运行效果](assets/pwsh-preview.png)
+
+本机 PowerShell 7 + oh-my-posh 33.4.2 + `neko.omp.json` 主题的实际终端效果：橙色猫猫提示符、右对齐的路径 / git 分支 / 时间，以及带文件图标的 `Get-ChildItem` 列表。
+
+> 图中文件图标用 emoji 示意；Terminal-Icons 的真实图标需要 Nerd Font（见下方「其他说明」）。
 
 ## 包含什么
 
@@ -15,14 +39,6 @@
 | ExecutionPolicy | 通过 `powershell.config.json` 设为 `RemoteSigned`，保留已有键 |
 
 `profile.ps1` 是幂等的：依赖缺失时自动跳过对应功能，不会让终端启动时刷红字。
-
-## 运行效果预览
-
-![pwsh 运行效果](assets/pwsh-preview.png)
-
-本机 PowerShell 7 + oh-my-posh 33.4.2 + `neko.omp.json` 主题的实际终端效果：橙色猫猫提示符、右对齐的路径 / git 分支 / 时间，以及带文件图标的 `Get-ChildItem` 列表。
-
-> 图中文件图标用 emoji 示意；Terminal-Icons 的真实图标需要 Nerd Font（见下方字体说明）。
 
 ## 一键安装（推荐）
 
@@ -100,26 +116,32 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Elevate
 | Terminal-Icons | PSGallery `Install-Module` → 直接下载 nupkg 解压 → GitHub 源码解压 → 手动指引 |
 | WinGet.CommandNotFound | PSGallery `Install-Module` → nupkg 解压 → winget 安装 WinGet 客户端 → 手动指引 |
 
-**关于 PowerShell 7 更新**（重要）：
-- 微软从 7.6.0 起 winget 默认装 **MSIX**，从 7.7.0 起**取消 MSI 包**。MSIX 商店版无法通过 winget 升级（会出现退出码 `-1978335189` = "No applicable update found"）。
-- 脚本会检测安装方式（MSI/MSIX/ZIP/dotnet），MSIX 时明确提示并**询问**是否下载安装包更新，可选**自动安装**或**手动下载**（给出官网/GitHub/兰州大学镜像链接）。
-- 下载走国内镜像优先，绕过 GitHub API 限流（不用 API，直接拼 releases 直链）。
+### 关于 PowerShell 7 更新（重要）
 
-**运行前权限预检**：
+1. 微软从 7.6.0 起 winget 默认装 **MSIX**，从 7.7.0 起**取消 MSI 包**。MSIX 商店版无法通过 winget 升级（会出现退出码 `-1978335189` = "No applicable update found"）。
+2. 脚本会检测安装方式（MSI/MSIX/ZIP/dotnet），MSIX 时明确提示并**询问**是否下载安装包更新，可选**自动安装**或**手动下载**（给出官网/GitHub/兰州大学镜像链接）。
+3. 下载走国内镜像优先，绕过 GitHub API 限流（不用 API，直接拼 releases 直链）。
+
+### 运行前权限预检
+
 脚本在 TUI 之前会先做一次权限预检，一次性检查并报告：管理员状态、执行策略、关键目录（临时目录/用户文档/PowerShell 配置/本地程序目录）可写性、winget 可用性。这样避免运行到一半才因权限不足中断。不可写目录会明确列出并给出处理建议。
 
-**管理员权限**：
+### 管理员权限
+
 - 默认使用用户级安装（CurrentUser / 便携版），**无需管理员**。
 - 需要系统级操作时加 `-Elevate` 自动申请 UAC 提权，或手动以管理员身份运行；显式 `-Elevate` 会在 TUI 前先提权，不丢失你的勾选。
-- winget 若返回"需要管理员"（退出码 `0x8A150019`），会给出明确提示而非静默失败。
-- 所有文件写入（profile / 配置）都有异常保护：权限不足时记录问题并继续，不中断整个流程；结尾汇总"权限问题"清单。
+- winget 若返回「需要管理员」（退出码 `0x8A150019`），会给出明确提示而非静默失败。
+- 所有文件写入（profile / 配置）都有异常保护：权限不足时记录问题并继续，不中断整个流程；结尾汇总「权限问题」清单。
 
-**安装后的环境配置**（均会**询问用户**确认）：
+### 安装后的环境配置
+
+以下操作均会**询问用户**确认：
+
 - 是否将 PowerShell 7 加入**用户 PATH**（确保命令行可直接 `pwsh`）。
 - 是否设为 **Windows Terminal 默认终端**（影响 Win+X 菜单 / 开始菜单里打开的终端）。修改前自动备份 `settings.json`。
 - 是否在**开始菜单**创建/更新「PowerShell 7」快捷方式。
 
-其他说明：
+### 其他说明
 
 - 安装前会备份已有的 `Microsoft.PowerShell_profile.ps1`（带时间戳后缀）。
 - 写 `powershell.config.json` 时会保留文件里已有的其他配置项。
@@ -145,10 +167,24 @@ git push -u origin main
 
 ## 文件说明
 
-- `启动配置.cmd` — 双击启动入口（弹窗终端 + UTF-8 + TUI）
-- `install.ps1` — 一键安装入口（TUI 勾选、依赖检测、多通道回退、备份、写配置）
-- `profile.ps1` — 实际的 PowerShell 7 profile 源文件
-- `README.md` — 本文档
-- `CHANGELOG.md` — 版本记录
-- `pwsh配置-AI提示词.md` — 自包含提示词：把正文整段发给另一台电脑的 AI Agent，即可在没有源文件夹的情况下复刻同一套配置（含逐字 profile、安装通道、验收清单）
-- `assets/pwsh-preview.png` — 运行效果预览图（README 顶部引用）
+| 文件 | 说明 |
+| --- | --- |
+| `启动配置.cmd` | 双击启动入口（弹窗终端 + UTF-8 + TUI） |
+| `install.ps1` | 一键安装入口（TUI 勾选、依赖检测、多通道回退、备份、写配置） |
+| `profile.ps1` | 实际的 PowerShell 7 profile 源文件 |
+| `pwsh配置-AI提示词.md` | 自包含提示词：把正文整段发给另一台电脑的 AI Agent，即可在没有源文件夹的情况下复刻同一套配置（含逐字 profile、安装通道、验收清单） |
+| `assets/pwsh-preview.png` | 运行效果预览图（README 顶部引用） |
+| `README.md` | 本文档 |
+| `CHANGELOG.md` | 版本记录 |
+
+## 作者
+
+| 项目 | 信息 |
+| --- | --- |
+| 作者 | **Quiet-zh** |
+| GitHub | [@Quiet-zh](https://github.com/Quiet-zh) |
+| 仓库 | [Quiet-zh/pwsh-profile](https://github.com/Quiet-zh/pwsh-profile) |
+| 问题反馈 | [Issues](https://github.com/Quiet-zh/pwsh-profile/issues) |
+
+- 运行 `install.ps1` 时，TUI 顶部横幅与结束页都会显示作者 **GitHub Quiet-zh**，界面顶部同时显示版本号。
+- 如果这个配置帮到了你，欢迎去仓库点个 ⭐ Star 支持一下。

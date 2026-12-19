@@ -31,7 +31,7 @@
 .PARAMETER ForceAdmin
     内部参数：提权后标记，避免重复提权。
 .NOTES
-    版本: 1.4.1
+    版本: 1.4.2
     作者: GitHub Quiet-zh
     用法: powershell -ExecutionPolicy Bypass -File .\install.ps1
           pwsh -File ./install.ps1
@@ -46,7 +46,7 @@ param(
     [switch]$ForceAdmin
 )
 
-$Script:Version = '1.4.1'
+$Script:Version = '1.4.2'
 $Script:Author = 'GitHub Quiet-zh'
 $ErrorActionPreference = 'Stop'
 $Script:Failed = @()
