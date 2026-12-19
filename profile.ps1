@@ -1,6 +1,6 @@
 ﻿<#
     pwsh-profile - 个人 PowerShell 7 配置
-    版本: 1.0.1
+    版本: 1.3.0
     来源: 由 install.ps1 部署到 $PROFILE.CurrentUserCurrentHost
 
     修改主题：改下面的 $OMP_THEME 即可（主题文件来自 oh-my-posh 的 themes 目录）

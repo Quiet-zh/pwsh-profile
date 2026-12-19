@@ -7,14 +7,17 @@
     交互方式：以 TUI 多选框列出全部可安装项，支持上下键移动、空格勾选、
     A 全选、N 取消全选、Enter 确认、Esc 退出。双击「启动配置.cmd」可弹出终端窗口。
 
-    进度反馈：下载任务显示真实字节百分比进度条；静默命令（winget/msiexec）显示旋转指示器；
+    进度反馈：下载任务显示真实字节百分比进度条；静默命令（winget/msiexec）显示进度提示；
     整体流程显示 [i/N] 阶段进度。非交互终端自动降级为普通文本输出。
 
-    冗余策略：每个依赖都准备了多条安装通道，前一条失败会自动尝试下一条，
-    全部失败时才提示手动处理，不会因为单一渠道（如 winget 源异常）而中断。
+    冗余策略：每个依赖都准备了多条安装通道（含国内镜像兜底），前一条失败会自动尝试下一条，
+    全部失败时才提示手动处理，不会因为单一渠道（如 winget 源异常、GitHub 限流）而中断。
 
-    脚本若从 Windows PowerShell 5.1 启动，会自动切换到 PowerShell 7 执行，
-    以保证模块安装到正确的目录。
+    管理员权限：需要提权的操作（如 msiexec 安装）会检测权限；非管理员时会提示，
+    可用 -Elevate 自动申请 UAC 提权，或手动以管理员身份运行。
+
+    已安装依赖：TUI 会检测每个依赖的安装状态，已安装的项可用空格切换「跳过/重装/卸载」。
+    脚本若从 Windows PowerShell 5.1 启动，会自动切换到 PowerShell 7 执行。
 .PARAMETER Theme
     oh-my-posh 主题名，默认 neko.omp.json。
 .PARAMETER DryRun
@@ -23,8 +26,13 @@
     跳过 PowerShell 7 安装/更新询问。
 .PARAMETER NoTui
     不使用 TUI，改为默认全选全部依赖（适合脚本化调用）。
+.PARAMETER Elevate
+    需要时自动通过 UAC 申请管理员权限并重新运行脚本。
+.PARAMETER ForceAdmin
+    内部参数：提权后标记，避免重复提权。
 .NOTES
-    版本: 1.2.0
+    版本: 1.3.0
+    作者: GitHub Quiet-zh
     用法: powershell -ExecutionPolicy Bypass -File .\install.ps1
           pwsh -File ./install.ps1
 #>
@@ -33,12 +41,49 @@ param(
     [string]$Theme = 'neko.omp.json',
     [switch]$DryRun,
     [switch]$SkipPwshPrompt,
-    [switch]$NoTui
+    [switch]$NoTui,
+    [switch]$Elevate,
+    [switch]$ForceAdmin
 )
 
-$Script:Version = '1.2.0'
+$Script:Version = '1.3.0'
+$Script:Author = 'GitHub Quiet-zh'
 $ErrorActionPreference = 'Stop'
 $Script:Failed = @()
+$Script:RestartNeeded = @()
+
+# ---------------- 管理员权限 ----------------
+function Test-IsAdmin {
+    try {
+        $principal = New-Object System.Security.Principal.WindowsPrincipal(
+            [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        )
+        return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { return $false }
+}
+
+function Request-Elevation {
+    if (Test-IsAdmin) { return }
+    if ($DryRun) { Write-Tip 'DryRun: 需要管理员权限（已跳过提权）'; return }
+    if (-not $Elevate) {
+        Write-Host "`n[需要管理员权限] 当前操作需要管理员权限，但脚本未被授予。" -ForegroundColor Yellow
+        Write-Host '  请以管理员身份重新运行本脚本，或加上 -Elevate 参数自动申请。' -ForegroundColor Yellow
+        throw '需要管理员权限'
+    }
+    Write-Host "`n正在申请管理员权限（UAC）..." -ForegroundColor Yellow
+    $scriptPath = $MyInvocation.ScriptName
+    if (-not $scriptPath) { $scriptPath = $MyInvocation.MyCommand.Path }
+    $args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$scriptPath`"", '-ForceAdmin')
+    if ($Theme -ne 'neko.omp.json') { $args += @('-Theme', $Theme) }
+    if ($SkipPwshPrompt) { $args += '-SkipPwshPrompt' }
+    if ($NoTui) { $args += '-NoTui' }
+    try {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList $args -Verb RunAs -Wait
+        Write-Ok '管理员操作完成'
+    } catch {
+        throw "提权失败：$($_.Exception.Message)"
+    }
+}
 
 # ---------------- 输出辅助 ----------------
 function Write-Step { param([string]$Msg) Write-Host "`n==> $Msg" -ForegroundColor Cyan }
@@ -192,60 +237,85 @@ function Format-Display {
     return $result + (' ' * ($Width - $current))
 }
 
+# 三态动作：skip=跳过 / install=安装或重装 / uninstall=卸载
+function Get-ActionLabel {
+    param([string]$Action, [bool]$Installed)
+    switch ($Action) {
+        'install'   { return $(if ($Installed) { '重装' } else { '安装' }) }
+        'uninstall' { return '卸载' }
+        default     { return '跳过' }
+    }
+}
+
 function Draw-Selector {
     param(
         [object[]]$Items,
         [int]$Index,
-        [hashtable]$Checked,
-        [string]$Version
+        [hashtable]$Actions,
+        [string]$Version,
+        [string]$Author
     )
 
-    $W = 70
+    $W = 74
     $border = '+' + ('-' * ($W - 2)) + '+'
     Clear-Tui
     Write-Host $border -ForegroundColor DarkCyan
-    Write-Host ('| ' + (Format-Display "pwsh-profile 一键配置 v$Version" ($W - 4)) + ' |') -ForegroundColor Magenta
+    Write-Host ('| ' + (Format-Display "pwsh-profile 一键配置 v$Version" 42) + (Format-Display "作者: $Author" ($W - 44)) + ' |') -ForegroundColor Magenta
     Write-Host $border -ForegroundColor DarkCyan
-    Write-Host ('| ' + (Format-Display '[↑↓] 移动   [空格] 勾选/取消   [A] 全选   [N] 取消全选   [Enter] 确认   [Esc] 退出' ($W - 4)) + ' |') -ForegroundColor DarkGray
+    Write-Host ('| ' + (Format-Display '[↑↓]移动 [空格]切换跳过/安装/重装/卸载 [A]全选 [N]取消 [Enter]确认 [Esc]退出' ($W - 4)) + ' |') -ForegroundColor DarkGray
     Write-Host $border -ForegroundColor DarkCyan
 
     for ($i = 0; $i -lt $Items.Count; $i++) {
         $item = $Items[$i]
-        $mark = if ($Checked[$item.Key]) { '[✓]' } else { '[ ]' }
+        $action = $Actions[$item.Key]
+        $label = Get-ActionLabel -Action $action -Installed $item.Installed
+        $mark = "[$label]"
         $pointer = if ($i -eq $Index) { '>' } else { ' ' }
-        $line = "$pointer $mark " + (Format-Display $item.Name 20) + (Format-Display $item.Status 39)
+        $markColor = switch ($action) { 'install' { 'Green' } 'uninstall' { 'Red' } default { 'DarkGray' } }
+        $line = "$pointer " + (Format-Display $mark 8) + (Format-Display $item.Name 20) + (Format-Display $item.Status 40)
         $color = if ($i -eq $Index) { 'Cyan' } else { 'Gray' }
         Write-Host ('| ' + $line + ' |') -ForegroundColor $color
     }
 
     Write-Host $border -ForegroundColor DarkCyan
-    $count = @($Items | Where-Object { $Checked[$_.Key] }).Count
-    Write-Host ('| ' + (Format-Display "已选 $count / $($Items.Count) 项，按 Enter 开始安装" ($W - 4)) + ' |') -ForegroundColor Yellow
+    $installCount = @($Items | Where-Object { $Actions[$_.Key] -eq 'install' }).Count
+    $uninstallCount = @($Items | Where-Object { $Actions[$_.Key] -eq 'uninstall' }).Count
+    $summary = "安装/重装 $installCount 项，卸载 $uninstallCount 项，按 Enter 执行"
+    Write-Host ('| ' + (Format-Display $summary ($W - 4)) + ' |') -ForegroundColor Yellow
     Write-Host $border -ForegroundColor DarkCyan
 }
 
 function Show-DependencySelector {
-    param([object[]]$Items, [string]$Version)
+    param([object[]]$Items, [string]$Version, [string]$Author)
 
-    $checked = @{}
-    foreach ($item in $Items) { $checked[$item.Key] = $true }
+    # 默认：已安装项=跳过，未安装项=安装
+    $actions = @{}
+    foreach ($item in $Items) {
+        $actions[$item.Key] = if ($item.Installed) { 'skip' } else { 'install' }
+    }
     $index = 0
 
     if (-not [Environment]::UserInteractive) {
-        Write-Tip '非交互环境：跳过 TUI，默认全选全部依赖'
-        return @($Items | ForEach-Object { $_.Key })
+        Write-Tip '非交互环境：跳过 TUI，默认未装项安装、已装项跳过'
+        return $actions
     }
 
     try {
         Set-TuiCursor -Visible $false
     } catch {
-        Write-Tip '当前终端不支持隐藏光标：跳过 TUI，默认全选'
-        return @($Items | ForEach-Object { $_.Key })
+        Write-Tip '当前终端不支持隐藏光标：跳过 TUI，使用默认选择'
+        return $actions
+    }
+
+    # 空格循环：未装项 skip->install->skip；已装项 skip->install(重装)->uninstall->skip
+    $cycle = @{
+        'False' = @('skip', 'install')
+        'True'  = @('skip', 'install', 'uninstall')
     }
 
     try {
         while ($true) {
-            Draw-Selector -Items $Items -Index $index -Checked $checked -Version $Version
+            Draw-Selector -Items $Items -Index $index -Actions $actions -Version $Version -Author $Author
             $key = Read-TuiKey
             switch ($key.Key.ToString()) {
                 'UpArrow' {
@@ -255,17 +325,19 @@ function Show-DependencySelector {
                     $index = if ($index -ge $Items.Count - 1) { 0 } else { $index + 1 }
                 }
                 'Spacebar' {
-                    $keyName = $Items[$index].Key
-                    $checked[$keyName] = -not $checked[$keyName]
+                    $item = $Items[$index]
+                    $states = $cycle[$item.Installed.ToString()]
+                    $cur = [array]::IndexOf($states, $actions[$item.Key])
+                    $actions[$item.Key] = $states[($cur + 1) % $states.Count]
                 }
                 'A' {
-                    foreach ($item in $Items) { $checked[$item.Key] = $true }
+                    foreach ($item in $Items) { $actions[$item.Key] = 'install' }
                 }
                 'N' {
-                    foreach ($item in $Items) { $checked[$item.Key] = $false }
+                    foreach ($item in $Items) { $actions[$item.Key] = 'skip' }
                 }
                 'Enter' {
-                    return @($Items | Where-Object { $Checked[$_.Key] } | ForEach-Object { $_.Key })
+                    return $actions
                 }
                 'Escape' {
                     return $null
@@ -300,8 +372,19 @@ function Invoke-Native {
 
     $global:LASTEXITCODE = 0
     & $Exe @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "命令失败（退出码 $LASTEXITCODE）: $Exe $($Arguments -join ' ')"
+    $code = $LASTEXITCODE
+
+    # winget 的"无适用更新/已是最新"退出码不是失败：
+    # 0x8A15002B (-1978335189) = APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE
+    # 0x8A15001E (-1978335202) = 已通过 store 安装（install 场景）
+    $wingetOkCodes = @(0, -1978335189, -1978335202)
+    $isWingetOk = ($Exe -match 'winget') -and ($code -in $wingetOkCodes)
+
+    if ($code -ne 0 -and -not $isWingetOk) {
+        throw "命令失败（退出码 $code）: $Exe $($Arguments -join ' ')"
+    }
+    if ($isWingetOk -and $code -ne 0) {
+        Write-Tip 'winget 报告无需更新或已是最新版本（视为成功）'
     }
 
     if ($ProgressLabel -and $script:ProgressEnabled) {
@@ -367,15 +450,169 @@ function Get-PwshVersion {
     }
 }
 
-function Install-PwshFromMsi {
+# 从镜像或官网下载 PowerShell 7 便携版 ZIP（不依赖 GitHub API，避免限流）。
+# 7.7+ 已取消 MSI，ZIP 便携版是可靠的兜底方案，解压到用户目录无需管理员。
+function Install-PwshFromZip {
     $arch = Get-Architecture
-    $headers = @{ 'User-Agent' = 'pwsh-profile-bootstrap' }
-    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/PowerShell/PowerShell/releases/latest' -Headers $headers
-    $asset = $release.assets | Where-Object { $_.name -match "^PowerShell-.*-win-$arch\.msi$" } | Select-Object -First 1
-    if (-not $asset) { throw "GitHub 最新发布中未找到 $arch 架构的 MSI 安装包" }
-    $msi = Join-Path $env:TEMP $asset.name
-    Invoke-DownloadWithProgress -Uri $asset.browser_download_url -OutFile $msi -Label '下载 PowerShell 7 安装包'
-    Invoke-Native -Exe 'msiexec' -Arguments @('/i', $msi, '/qn', '/norestart') -ProgressLabel '安装 PowerShell 7（静默）'
+    $version = $script:PwshTargetVersion
+    if (-not $version) { throw '未确定 PowerShell 目标版本' }
+    $fileName = "PowerShell-$version-win-$arch.zip"
+
+    # 候选源：兰州大学镜像（国内）→ GitHub 官方直链
+    $urls = @(
+        "https://mirror4.lzu.edu.cn/github-release/PowerShell/PowerShell/v$version%20Release%20of%20PowerShell/$fileName",
+        "https://github.com/PowerShell/PowerShell/releases/download/v$version/$fileName"
+    )
+
+    $zip = $null
+    $lastErr = ''
+    foreach ($url in $urls) {
+        try {
+            $zip = Join-Path $env:TEMP $fileName
+            if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+            Invoke-DownloadWithProgress -Uri $url -OutFile $zip -Label "下载 PowerShell 7 ($version)"
+            if ((Get-Item $zip).Length -gt 1MB) { break }
+            $lastErr = '下载文件过小，可能不是有效安装包'
+            $zip = $null
+        } catch {
+            $lastErr = $_.Exception.Message
+            Write-Tip "下载失败（$($url.Split('/')[2])）：$lastErr，尝试下一个源"
+            $zip = $null
+        }
+    }
+    if (-not $zip) { throw "所有下载源均失败：$lastErr" }
+
+    # 解压到用户目录（免管理员）
+    $installDir = Join-Path $env:LOCALAPPDATA 'Programs\PowerShell-7'
+    if (-not (Test-Path -LiteralPath $installDir)) {
+        New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+    }
+    Write-Progress-Bar -Label '解压 PowerShell 7 便携版' -Percent -1 -Detail '请稍候'
+    Expand-Archive -LiteralPath $zip -DestinationPath $installDir -Force
+    Complete-Progress-Bar
+
+    # 持久化 PATH
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if ($userPath -notlike "*$installDir*") {
+        [Environment]::SetEnvironmentVariable('Path', "$userPath;$installDir", 'User')
+        $env:PATH = "$env:PATH;$installDir"
+        Write-Ok "已将 $installDir 加入用户 PATH（新终端生效）"
+    }
+    $script:RestartNeeded += 'PowerShell 7 便携版已安装，请重新打开终端使 PATH 生效'
+}
+
+# 确定 PowerShell 目标版本：优先用 winget 查询（不走 GitHub API），失败则用已知版本兜底
+function Get-PwshTargetVersion {
+    try {
+        if (Test-Winget) {
+            $out = & winget show --id Microsoft.PowerShell --exact --disable-interactivity 2>$null
+            $line = $out | Where-Object { $_ -match '^Version:' } | Select-Object -First 1
+            if ($line -match 'Version:\s*([\d.]+)') { return $Matches[1] }
+        }
+    } catch {}
+    # 兜底版本（定期更新；ZIP 方案对具体小版本不敏感）
+    return '7.7.1'
+}
+
+# 检测 PowerShell 7 的安装方式（MSI / MSIX / ZIP / dotnet / 未知）
+function Get-PwshInstallType {
+    param([string]$ExePath)
+    if (-not $ExePath) { return 'none' }
+    try {
+        $resolved = (Resolve-Path -LiteralPath $ExePath -ErrorAction SilentlyContinue).Path
+        if (-not $resolved) { $resolved = $ExePath }
+        if ($resolved -match '\\WindowsApps\\') { return 'MSIX' }
+        if ($resolved -match '\\\.dotnet\\tools\\') { return 'dotnet' }
+        if ($resolved -match '\\Program Files\\PowerShell\\') { return 'MSI' }
+        if ($resolved -match '\\AppData\\Local\\Programs\\PowerShell-7') { return 'ZIP' }
+        return 'unknown'
+    } catch { return 'unknown' }
+}
+
+# winget 是否能管理该安装（MSIX 商店版无法通过 winget 升级）
+function Test-WingetCanManagePwsh {
+    if (-not (Test-Winget)) { return $false }
+    try {
+        # 用 winget list 精确查询；ExitCode 非 0 表示 winget 找不到该包（如 MSIX 商店版）
+        $null = & winget list --id Microsoft.PowerShell --exact 2>&1
+        if ($LASTEXITCODE -ne 0) { return $false }
+        return $true
+    } catch { return $false }
+}
+
+# 配置 PowerShell 7 到用户 PATH
+function Set-PwshUserPath {
+    param([string]$PwshDir)
+    if (-not $PwshDir -or -not (Test-Path -LiteralPath $PwshDir)) {
+        Write-Tip "Pwsh 目录不存在，跳过 PATH 配置：$PwshDir"
+        return
+    }
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if ($userPath -like "*$PwshDir*") {
+        Write-Ok 'PATH 已包含该 PowerShell 7 目录，无需修改'
+        return
+    }
+    [Environment]::SetEnvironmentVariable('Path', "$userPath;$PwshDir", 'User')
+    $env:PATH = "$env:PATH;$PwshDir"
+    Write-Ok "已将 $PwshDir 加入用户 PATH（新终端生效）"
+    $script:RestartNeeded += 'PATH 已更新，请重新打开终端'
+}
+
+# 创建开始菜单快捷方式（指向指定 pwsh.exe）
+function New-PwshStartMenuShortcut {
+    param([string]$PwshExe)
+    if (-not $PwshExe -or -not (Test-Path -LiteralPath $PwshExe)) {
+        Write-Tip "Pwsh 不存在，跳过快捷方式：$PwshExe"
+        return
+    }
+    $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+    $lnkPath = Join-Path $startMenu 'PowerShell 7.lnk'
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($lnkPath)
+        $shortcut.TargetPath = $PwshExe
+        $shortcut.WorkingDirectory = $env:USERPROFILE
+        $shortcut.IconLocation = "$PwshExe,0"
+        $shortcut.Description = 'PowerShell 7'
+        $shortcut.Save()
+        Write-Ok "已创建开始菜单快捷方式：$lnkPath"
+    } catch {
+        Write-Tip "创建快捷方式失败：$($_.Exception.Message)"
+    }
+}
+
+# 把 pwsh 设为 Windows Terminal 默认 profile
+function Set-WindowsTerminalDefaultPwsh {
+    $settingsPath = "$env:LOCALAPPDATA\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json"
+    if (-not (Test-Path -LiteralPath $settingsPath)) {
+        Write-Tip '未检测到 Windows Terminal，跳过默认终端设置'
+        return
+    }
+    try {
+        $raw = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8
+        $json = $raw | ConvertFrom-Json
+        $profiles = @($json.profiles.list)
+        # 找 commandline 含 pwsh，或 source 为 PowerShellCore 的 profile
+        $pwshProfile = $profiles | Where-Object {
+            ($_.commandline -match 'pwsh') -or ($_.source -eq 'Windows.Terminal.PowershellCore')
+        } | Where-Object { $_.name -notmatch '预览|Preview' } | Select-Object -First 1
+        if (-not $pwshProfile) {
+            Write-Tip 'Windows Terminal 中未找到 PowerShell 7 profile，跳过'
+            return
+        }
+        if ($json.defaultProfile -eq $pwshProfile.guid) {
+            Write-Ok "Windows Terminal 默认已是 PowerShell 7（$($pwshProfile.name)）"
+            return
+        }
+        $backup = "$settingsPath.bak-" + (Get-Date -Format 'yyyyMMdd-HHmmss')
+        Copy-Item -LiteralPath $settingsPath -Destination $backup -Force
+        $json.defaultProfile = $pwshProfile.guid
+        $json | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $settingsPath -Encoding UTF8
+        Write-Ok "已将 PowerShell 7 设为 Windows Terminal 默认（备份：$backup）"
+        $script:RestartNeeded += 'Windows Terminal 默认终端已更改，请重新打开终端'
+    } catch {
+        Write-Tip "设置 Windows Terminal 默认终端失败：$($_.Exception.Message)"
+    }
 }
 
 function Get-PwshInstallStrategies {
@@ -391,8 +628,8 @@ function Get-PwshInstallStrategies {
             }
         },
         @{
-            Name = '官方 MSI 安装（GitHub 最新版）'
-            Script = { Install-PwshFromMsi }
+            Name = '镜像 ZIP 便携版安装（兰州大学/github 直链，无需管理员）'
+            Script = { Install-PwshFromZip }
         },
         @{
             Name = '手动安装指引'
@@ -417,8 +654,8 @@ function Get-PwshUpgradeStrategies {
             }
         },
         @{
-            Name = '官方 MSI 覆盖安装（GitHub 最新版，MSI 升级会保留配置）'
-            Script = { Install-PwshFromMsi }
+            Name = '镜像 ZIP 覆盖安装（便携版，无需管理员）'
+            Script = { Install-PwshFromZip }
         },
         @{
             Name = 'winget 以安装模式重试'
@@ -436,23 +673,25 @@ function Get-PwshUpgradeStrategies {
 # ---------------- oh-my-posh ----------------
 function Install-OhMyPoshFromGitHub {
     $arch = Get-Architecture
-    $zipName = if ($arch -eq 'arm64') { 'oh-my-posh-windows-arm64.zip' } else { 'oh-my-posh-windows-amd64.zip' }
-    $url = "https://github.com/JanDeDobbeleer/oh-my-posh/releases/latest/download/$zipName"
-    $zip = Join-Path $env:TEMP $zipName
-    Invoke-DownloadWithProgress -Uri $url -OutFile $zip -Label '下载 oh-my-posh'
+    # 官方 release 提供的是单个 exe：posh-windows-amd64.exe / posh-windows-arm64.exe
+    $exeName = if ($arch -eq 'arm64') { 'posh-windows-arm64.exe' } else { 'posh-windows-amd64.exe' }
+    $url = "https://github.com/JanDeDobbeleer/oh-my-posh/releases/latest/download/$exeName"
+    $tmpExe = Join-Path $env:TEMP $exeName
+    Invoke-DownloadWithProgress -Uri $url -OutFile $tmpExe -Label '下载 oh-my-posh'
 
     $bin = Join-Path $env:LOCALAPPDATA 'Programs\oh-my-posh\bin'
     if (-not (Test-Path -LiteralPath $bin)) {
         New-Item -ItemType Directory -Path $bin -Force | Out-Null
     }
-    Expand-Archive -LiteralPath $zip -DestinationPath $bin -Force
+    Copy-Item -LiteralPath $tmpExe -Destination (Join-Path $bin 'oh-my-posh.exe') -Force
     $env:PATH = "$env:PATH;$bin"
 
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if ($userPath -notlike "*$bin*") {
         [Environment]::SetEnvironmentVariable('Path', "$userPath;$bin", 'User')
-        Write-Tip '已将 oh-my-posh 目录加入用户 PATH（新终端生效）'
+        Write-Ok "已将 $bin 加入用户 PATH（新终端生效）"
     }
+    $script:RestartNeeded += 'oh-my-posh 通过 exe 安装，请重新打开终端使 PATH 生效'
 }
 
 function Get-OhMyPoshStrategies {
@@ -572,6 +811,7 @@ if ($PSEdition -ne 'Core' -and -not $DryRun) {
     if (-not $exe) {
         Write-Tip '当前为 Windows PowerShell 5.1，且未检测到 PowerShell 7。'
         if (Confirm-YesNo '是否先安装 PowerShell 7？' 'Y') {
+            $script:PwshTargetVersion = Get-PwshTargetVersion
             $null = Invoke-WithFallback -Title '安装 PowerShell 7（自举）' -Strategies (Get-PwshInstallStrategies)
             $exe = Get-PwshExe
         }
@@ -582,6 +822,7 @@ if ($PSEdition -ne 'Core' -and -not $DryRun) {
         if ($Theme -ne 'neko.omp.json') { $passThru += @('-Theme', $Theme) }
         if ($SkipPwshPrompt) { $passThru += '-SkipPwshPrompt' }
         if ($NoTui) { $passThru += '-NoTui' }
+        if ($ForceAdmin) { $passThru += '-ForceAdmin' }
         & $exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $MyInvocation.MyCommand.Path @passThru
         exit $LASTEXITCODE
     }
@@ -591,11 +832,23 @@ if ($PSEdition -ne 'Core' -and -not $DryRun) {
 
 # ---------------- 主流程 ----------------
 Write-Host "`npwsh-profile 一键配置 v$Script:Version" -ForegroundColor Magenta
+Write-Host "作者：$Script:Author" -ForegroundColor DarkGray
 if ($DryRun) {
     Write-Host '  *** DryRun 模式：不会安装任何依赖，也不会修改任何文件 ***' -ForegroundColor Yellow
 }
 if ($PSEdition -ne 'Core') {
     Write-Tip '当前为 Windows PowerShell 5.1 的 DryRun 预览；实际运行会自动切换到 PowerShell 7'
+}
+# 管理员状态提示：本工具默认用用户级安装（CurrentUser/便携版），多数情况无需管理员。
+# 若需系统级安装（如 winget 机器级），可用 -Elevate 自动提权。
+if (Test-IsAdmin) {
+    Write-Tip '当前以管理员权限运行'
+} else {
+    Write-Tip '当前为标准用户权限（默认使用用户级安装，无需管理员；如需系统级操作可加 -Elevate）'
+    if ($Elevate -and -not $ForceAdmin -and -not $DryRun) {
+        Request-Elevation
+        exit 0
+    }
 }
 
 $scriptDir = $PSScriptRoot
@@ -619,55 +872,56 @@ if (Test-Path -LiteralPath $configPath) {
     try { $currentPolicy = (Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json).'Microsoft.PowerShell:ExecutionPolicy' } catch {}
 }
 
+$profileExists = Test-Path -LiteralPath $targetProfile
 $items = @(
     @{
-        Key = 'pwsh'
-        Name = 'PowerShell 7'
+        Key = 'pwsh'; Name = 'PowerShell 7'; Installed = [bool]$pwshExe
         Status = $(if ($pwshExe) { "已安装 $pwshVersion（可检查更新）" } else { '未安装，将安装' })
     },
     @{
-        Key = 'omp'
-        Name = 'oh-my-posh'
+        Key = 'omp'; Name = 'oh-my-posh'; Installed = $ompInstalled
         Status = $(if ($ompInstalled) { "已安装 $ompVersion（主题 $Theme）" } else { "未安装，将安装（主题 $Theme）" })
     },
     @{
-        Key = 'ti'
-        Name = 'Terminal-Icons'
+        Key = 'ti'; Name = 'Terminal-Icons'; Installed = $tiInstalled
         Status = $(if ($tiInstalled) { '已安装' } else { '未安装，将安装' })
     },
     @{
-        Key = 'cnf'
-        Name = 'WinGet 命令提示'
+        Key = 'cnf'; Name = 'WinGet 命令提示'; Installed = $cnfInstalled
         Status = $(if ($cnfInstalled) { '已安装' } else { '未安装，将安装' })
     },
     @{
-        Key = 'profile'
-        Name = '部署 profile'
-        Status = '将写入用户 PowerShell 配置目录'
+        Key = 'profile'; Name = '部署 profile'; Installed = $profileExists
+        Status = $(if ($profileExists) { '已存在（可重装/卸载）' } else { '将写入用户 PowerShell 配置目录' })
     },
     @{
-        Key = 'execpolicy'
-        Name = 'ExecutionPolicy'
+        Key = 'execpolicy'; Name = 'ExecutionPolicy'; Installed = [bool]$currentPolicy
         Status = $(if ($currentPolicy) { "当前 $currentPolicy → 将设为 RemoteSigned" } else { '将设为 RemoteSigned' })
     }
 )
 
 if ($DryRun -or $NoTui) {
-    $selectedKeys = @($items | ForEach-Object { $_.Key })
-    Write-Tip "$(if ($DryRun) { 'DryRun' } else { 'NoTui' }): 默认全选全部依赖"
+    # 预览/脚本模式：未装项=install，已装项=skip
+    $actions = @{}
+    foreach ($item in $items) { $actions[$item.Key] = if ($item.Installed) { 'skip' } else { 'install' } }
+    Write-Tip "$(if ($DryRun) { 'DryRun' } else { 'NoTui' }): 未装项安装、已装项跳过"
 } else {
-    $selectedKeys = Show-DependencySelector -Items $items -Version $Script:Version
-    if ($null -eq $selectedKeys) {
+    $actions = Show-DependencySelector -Items $items -Version $Script:Version -Author $Script:Author
+    if ($null -eq $actions) {
         Write-Host '已取消配置。' -ForegroundColor Yellow
         exit 0
     }
 }
 
 $do = @{}
-foreach ($selectedKey in $selectedKeys) { $do[$selectedKey] = $true }
+foreach ($k in $actions.Keys) { $do[$k] = $actions[$k] }
 
-# 整体阶段进度：N = 勾选的项数
-$script:StageTotal = @($selectedKeys).Count
+# 初始化 PowerShell 目标版本（用于镜像 ZIP 下载）
+$script:PwshTargetVersion = Get-PwshTargetVersion
+
+# 整体阶段进度：N = 有动作（install/uninstall）的项数
+$activeKeys = @($actions.Keys | Where-Object { $actions[$_] -ne 'skip' })
+$script:StageTotal = $activeKeys.Count
 $script:StageIndex = 0
 function Write-Stage {
     param([string]$Msg)
@@ -679,18 +933,93 @@ function Write-Stage {
 }
 
 # 1. PowerShell 7
-if ($do['pwsh']) {
+if ($do['pwsh'] -eq 'uninstall') {
+    Write-Stage '卸载 PowerShell 7'
+    $null = Invoke-WithFallback -Title '卸载 PowerShell 7' -Strategies @(
+        @{
+            Name = 'winget 卸载'
+            Script = {
+                if (-not (Test-Winget)) { throw 'winget 不可用' }
+                Invoke-Native -Exe 'winget' -Arguments @('uninstall', '--id', 'Microsoft.PowerShell', '-e', '--silent') -ProgressLabel 'winget 卸载 PowerShell 7'
+            }
+        },
+        @{
+            Name = '提示手动卸载'
+            Script = {
+                Write-Tip '便携版请删除目录：%LOCALAPPDATA%\Programs\PowerShell-7；商店版请在设置中卸载'
+                throw '需要手动卸载'
+            }
+        }
+    )
+    $script:RestartNeeded += 'PowerShell 7 已卸载，请重新打开终端'
+}
+elseif ($do['pwsh'] -eq 'install') {
     Write-Stage '检查 PowerShell 7'
     if ($pwshExe) {
-        Write-Ok "已安装 PowerShell 7 ($pwshVersion)  [$pwshExe]"
-        if (-not $SkipPwshPrompt) {
-            if (Confirm-YesNo '是否检查并更新 PowerShell 7？' 'N') {
-                $null = Invoke-WithFallback -Title '更新 PowerShell 7' -Strategies (Get-PwshUpgradeStrategies)
+        $installType = Get-PwshInstallType -ExePath $pwshExe
+        Write-Ok "已安装 PowerShell 7 ($pwshVersion)  [$installType 方式]  [$pwshExe]"
+
+        if ($SkipPwshPrompt) {
+            Write-Skip '按参数要求跳过更新询问'
+        } elseif (-not (Confirm-YesNo '是否检查并更新 PowerShell 7？' 'N')) {
+            Write-Skip '按要求跳过更新'
+        } else {
+            # MSIX 商店版 winget 无法升级，需特殊处理
+            $wingetManageable = Test-WingetCanManagePwsh
+            if ($installType -eq 'MSIX' -or -not $wingetManageable) {
+                Write-Host "`n[注意] 检测到 PowerShell 7 为 MSIX（商店）版，winget 无法直接升级。" -ForegroundColor Yellow
+                Write-Host '  微软从 7.7.0 起取消 MSI 包，商店版需下载安装包替换（ZIP 便携版或用 winget 装 MSI）。' -ForegroundColor Yellow
+                if (Confirm-YesNo '是否下载安装包来更新 PowerShell 7？' 'Y') {
+                    if (Confirm-YesNo '  自动下载并运行安装？（选否则只给出手动下载链接）' 'Y') {
+                        # 自动：优先 winget 装 MSI 类型（可管理），退化到 ZIP 便携版
+                        $null = Invoke-WithFallback -Title '更新 PowerShell 7（安装包）' -Strategies @(
+                            @{
+                                Name = 'winget 安装 MSI 版（可后续 winget 升级）'
+                                Script = {
+                                    if (-not (Test-Winget)) { throw 'winget 不可用' }
+                                    Invoke-Native -Exe 'winget' -Arguments @(
+                                        'install', '--id', 'Microsoft.PowerShell', '-e', '--source', 'winget',
+                                        '--installer-type', 'wix', '--force',
+                                        '--accept-package-agreements', '--accept-source-agreements', '--silent'
+                                    ) -ProgressLabel 'winget 安装 PowerShell 7 MSI 版'
+                                }
+                            },
+                            @{
+                                Name = '镜像 ZIP 便携版安装'
+                                Script = { Install-PwshFromZip }
+                            }
+                        )
+                    } else {
+                        # 手动：给出下载链接
+                        Write-Host "`n请手动下载并安装 PowerShell 7：" -ForegroundColor Cyan
+                        Write-Host "  官网: https://aka.ms/pwsh" -ForegroundColor Cyan
+                        Write-Host "  GitHub: https://github.com/PowerShell/PowerShell/releases/latest" -ForegroundColor Cyan
+                        Write-Host "  国内镜像: https://mirror4.lzu.edu.cn/github-release/PowerShell/PowerShell/" -ForegroundColor Cyan
+                        Write-Tip '安装后重新运行本脚本以完成配置'
+                    }
+                } else {
+                    Write-Skip '跳过安装包更新'
+                }
             } else {
-                Write-Skip '按要求跳过更新'
+                # MSI / ZIP / 可管理安装：走标准 winget 升级流程
+                $null = Invoke-WithFallback -Title '更新 PowerShell 7' -Strategies (Get-PwshUpgradeStrategies)
+            }
+        }
+
+        # 询问配置 PATH 与默认终端（安装/更新后）
+        if (-not $DryRun) {
+            if (Confirm-YesNo '是否将 PowerShell 7 加入用户 PATH（确保命令行可直接 pwsh）？' 'Y') {
+                $newPwshDir = Split-Path -Parent (Get-PwshExe)
+                Set-PwshUserPath -PwshDir $newPwshDir
+            }
+            if (Confirm-YesNo '是否将 PowerShell 7 设为 Windows Terminal 默认终端（影响开始菜单/Win+X 的“终端”）？' 'Y') {
+                Set-WindowsTerminalDefaultPwsh
+            }
+            if (Confirm-YesNo '是否在开始菜单创建/更新“PowerShell 7”快捷方式？' 'N') {
+                New-PwshStartMenuShortcut -PwshExe (Get-PwshExe)
             }
         } else {
-            Write-Skip '按参数要求跳过更新询问'
+            Write-Tip 'DryRun: 跳过 PATH/默认终端/快捷方式配置询问'
         }
     } else {
         Write-Tip '未检测到 PowerShell 7'
@@ -698,12 +1027,40 @@ if ($do['pwsh']) {
             Write-Skip '按参数要求跳过安装'
         } elseif (Confirm-YesNo '是否安装 PowerShell 7？' 'Y') {
             $null = Invoke-WithFallback -Title '安装 PowerShell 7' -Strategies (Get-PwshInstallStrategies)
+            if (-not $DryRun) {
+                if (Confirm-YesNo '是否将 PowerShell 7 加入用户 PATH？' 'Y') {
+                    Set-PwshUserPath -PwshDir (Split-Path -Parent (Get-PwshExe))
+                }
+                if (Confirm-YesNo '是否设为 Windows Terminal 默认终端？' 'Y') {
+                    Set-WindowsTerminalDefaultPwsh
+                }
+            }
         }
     }
 }
 
 # 2. oh-my-posh
-if ($do['omp']) {
+if ($do['omp'] -eq 'uninstall') {
+    Write-Stage '卸载 oh-my-posh'
+    $null = Invoke-WithFallback -Title '卸载 oh-my-posh' -Strategies @(
+        @{
+            Name = 'winget 卸载'
+            Script = {
+                if (-not (Test-Winget)) { throw 'winget 不可用' }
+                Invoke-Native -Exe 'winget' -Arguments @('uninstall', '--id', 'JanDeDobbeleer.OhMyPosh', '-e', '--silent') -ProgressLabel 'winget 卸载 oh-my-posh'
+            }
+        },
+        @{
+            Name = '删除便携版目录'
+            Script = {
+                $binDir = Join-Path $env:LOCALAPPDATA 'Programs\oh-my-posh'
+                if (Test-Path -LiteralPath $binDir) { Remove-Item -LiteralPath $binDir -Recurse -Force }
+            }
+        }
+    )
+    $script:RestartNeeded += 'oh-my-posh 已卸载，请重新打开终端'
+}
+elseif ($do['omp'] -eq 'install') {
     Write-Stage '检查 oh-my-posh'
     if ($ompInstalled) {
         Write-Ok "已安装 oh-my-posh ($ompVersion)"
@@ -712,37 +1069,82 @@ if ($do['omp']) {
     }
 
     Write-Step "检查主题 '$Theme'"
+    # 主动探测主题目录：winget 安装后 POSH_THEMES_PATH 需重开终端才刷新
     $themeDirs = @()
     if ($env:POSH_THEMES_PATH) { $themeDirs += $env:POSH_THEMES_PATH }
     $themeDirs += Join-Path $env:LOCALAPPDATA 'oh-my-posh\themes'
+    $themeDirs += Join-Path $env:APPDATA 'oh-my-posh\themes'
+    $themeDirs += Join-Path $env:LOCALAPPDATA 'Programs\oh-my-posh\themes'
+    $themeDirs += Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\..\oh-my-posh\themes'
+    # 用 oh-my-posh 自身查询主题路径（最可靠）
+    try {
+        $ompHint = & oh-my-posh config path 2>$null
+        if ($ompHint) { $themeDirs += $ompHint }
+    } catch {}
+
     $themeFile = $themeDirs | ForEach-Object { Join-Path $_ $Theme } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if ($themeFile) {
         Write-Ok "主题已就绪：$themeFile"
+        # 持久化 POSH_THEMES_PATH，避免下次仍需探测
+        $themeParent = Split-Path -Parent $themeFile
+        if ($env:POSH_THEMES_PATH -ne $themeParent) {
+            [Environment]::SetEnvironmentVariable('POSH_THEMES_PATH', $themeParent, 'User')
+            $env:POSH_THEMES_PATH = $themeParent
+            Write-Ok "已持久化 POSH_THEMES_PATH=$themeParent"
+        }
     } else {
-        Write-Tip "未找到主题 '$Theme'。新安装的 oh-my-posh 需重开终端才会设置 POSH_THEMES_PATH；也可在 https://ohmyposh.dev/docs/themes 挑选其他主题后用 -Theme 指定。"
+        Write-Tip "未找到主题 '$Theme'。已探测路径：$($themeDirs -join '; ')"
+        Write-Tip "可重开终端后重试，或在 https://ohmyposh.dev/docs/themes 挑选其他主题后用 -Theme 指定。"
+        $script:RestartNeeded += 'oh-my-posh 主题未找到，请重开终端后重新运行以刷新 POSH_THEMES_PATH'
     }
 }
 
 # 3. PowerShell 模块
-if ($do['ti']) {
-    Write-Stage '检查模块 Terminal-Icons'
-    if ($tiInstalled) {
-        Write-Ok '模块 Terminal-Icons 已安装'
-    } else {
-        $null = Invoke-WithFallback -Title '安装模块 Terminal-Icons' -Strategies (Get-ModuleStrategies -Name 'Terminal-Icons')
-    }
-}
-if ($do['cnf']) {
-    Write-Stage '检查模块 Microsoft.WinGet.CommandNotFound'
-    if ($cnfInstalled) {
-        Write-Ok '模块 Microsoft.WinGet.CommandNotFound 已安装'
-    } else {
-        $null = Invoke-WithFallback -Title '安装模块 Microsoft.WinGet.CommandNotFound' -Strategies (Get-ModuleStrategies -Name 'Microsoft.WinGet.CommandNotFound')
+function Uninstall-PsModule {
+    param([string]$Name)
+    $moduleDirs = Get-Module -ListAvailable -Name $Name -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ModuleBase -Unique
+    if (-not $moduleDirs) { Write-Tip "未找到模块 $Name 的安装目录"; return }
+    foreach ($dir in $moduleDirs) {
+        Write-Tip "删除模块目录：$dir"
+        if (-not $DryRun) { Remove-Item -LiteralPath $dir -Recurse -Force }
     }
 }
 
+if ($do['ti'] -eq 'uninstall') {
+    Write-Stage '卸载模块 Terminal-Icons'
+    Uninstall-PsModule -Name 'Terminal-Icons'
+} elseif ($do['ti'] -eq 'install') {
+    Write-Stage '检查模块 Terminal-Icons'
+    if ($tiInstalled) { Write-Ok '模块 Terminal-Icons 已安装' }
+    else { $null = Invoke-WithFallback -Title '安装模块 Terminal-Icons' -Strategies (Get-ModuleStrategies -Name 'Terminal-Icons') }
+}
+if ($do['cnf'] -eq 'uninstall') {
+    Write-Stage '卸载模块 Microsoft.WinGet.CommandNotFound'
+    Uninstall-PsModule -Name 'Microsoft.WinGet.CommandNotFound'
+} elseif ($do['cnf'] -eq 'install') {
+    Write-Stage '检查模块 Microsoft.WinGet.CommandNotFound'
+    if ($cnfInstalled) { Write-Ok '模块 Microsoft.WinGet.CommandNotFound 已安装' }
+    else { $null = Invoke-WithFallback -Title '安装模块 Microsoft.WinGet.CommandNotFound' -Strategies (Get-ModuleStrategies -Name 'Microsoft.WinGet.CommandNotFound') }
+}
+
 # 4. 部署 profile
-if ($do['profile']) {
+if ($do['profile'] -eq 'uninstall') {
+    Write-Stage '卸载 profile'
+    if (Test-Path -LiteralPath $targetProfile) {
+        $backup = "$targetProfile.bak-" + (Get-Date -Format 'yyyyMMdd-HHmmss')
+        if ($DryRun) {
+            Write-Tip "DryRun: 将删除 $targetProfile（备份到 $backup）"
+        } else {
+            Copy-Item -LiteralPath $targetProfile -Destination $backup -Force
+            Remove-Item -LiteralPath $targetProfile -Force
+            Write-Ok "已删除 profile（备份：$backup）"
+        }
+    } else {
+        Write-Tip 'profile 不存在，无需卸载'
+    }
+    $script:RestartNeeded += 'profile 已卸载，请重新打开终端'
+}
+elseif ($do['profile'] -eq 'install') {
     Write-Stage '部署 profile'
     if (-not (Test-Path -LiteralPath $docRoot) -and -not $DryRun) {
         New-Item -ItemType Directory -Path $docRoot -Force | Out-Null
@@ -769,7 +1171,20 @@ if ($do['profile']) {
 }
 
 # 5. ExecutionPolicy
-if ($do['execpolicy']) {
+if ($do['execpolicy'] -eq 'uninstall') {
+    Write-Stage '卸载 ExecutionPolicy 配置'
+    if (Test-Path -LiteralPath $configPath) {
+        if ($DryRun) {
+            Write-Tip "DryRun: 将删除 $configPath"
+        } else {
+            Remove-Item -LiteralPath $configPath -Force
+            Write-Ok "已删除 $configPath"
+        }
+    } else {
+        Write-Tip 'powershell.config.json 不存在，无需卸载'
+    }
+}
+elseif ($do['execpolicy'] -eq 'install') {
     Write-Stage '写入 powershell.config.json'
     $config = @{ 'Microsoft.PowerShell:ExecutionPolicy' = 'RemoteSigned' }
     if (Test-Path -LiteralPath $configPath) {
@@ -799,9 +1214,17 @@ if ($script:StageTotal -gt 0) {
 }
 Write-Host "`n---------------- 配置汇总 ----------------" -ForegroundColor Magenta
 if ($Script:Failed.Count -eq 0) {
-    Write-Host '所选步骤已完成。重新打开 PowerShell 7 终端即可生效。' -ForegroundColor Green
+    Write-Host '所选步骤已完成。' -ForegroundColor Green
 } else {
     Write-Host "以下步骤的自动方案全部失败，请手动处理后重新运行脚本：" -ForegroundColor Red
     $Script:Failed | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
 }
+
+# 重启终端提示（安装/卸载 pwsh 或 oh-my-posh 后 PATH 变化）
+if ($script:RestartNeeded.Count -gt 0) {
+    Write-Host "`n[需要重启终端] 以下变更需重新打开终端才能生效：" -ForegroundColor Yellow
+    $script:RestartNeeded | Select-Object -Unique | ForEach-Object { Write-Host "  - $_" -ForegroundColor Yellow }
+}
+
 Write-Host "查看当前配置: pwsh -NoProfile -Command `"`$PROFILE`"" -ForegroundColor DarkGray
+Write-Host "pwsh-profile v$Script:Version  by $Script:Author" -ForegroundColor DarkGray

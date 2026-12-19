@@ -2,7 +2,7 @@
 
 把本机 PowerShell 7 的使用习惯打包成可移植配置，在新主机上一条命令完成部署。
 
-**版本：1.2.0**
+**版本：1.3.0** · 作者：GitHub Quiet-zh
 
 ## 包含什么
 
@@ -22,18 +22,18 @@
 
 ### TUI 交互界面
 
-启动后会列出全部可安装项，每项右侧显示当前状态（已安装版本 / 未安装）。键盘操作：
+启动后会列出全部可安装项，每项右侧显示当前状态（已安装版本 / 未安装），界面顶部显示作者 **GitHub Quiet-zh**。键盘操作：
 
 | 按键 | 功能 |
 | --- | --- |
 | `↑` / `↓` | 在选项间移动光标（首尾循环） |
-| `空格` | 勾选 / 取消勾选当前项 |
-| `A` | 一键全选 |
-| `N` | 取消全选 |
-| `Enter` | 确认，开始安装勾选的依赖 |
+| `空格` | 切换动作：未装项「跳过↔安装」；已装项「跳过→安装(重装)→卸载→跳过」 |
+| `A` | 一键全选（全部设为安装/重装） |
+| `N` | 取消全选（全部设为跳过） |
+| `Enter` | 确认，按各项动作执行 |
 | `Esc` | 退出，不做任何改动 |
 
-默认所有项都是勾选状态，界面底部会显示「已选 N / 6 项」。确认后脚本按勾选结果逐项执行，每项仍保留多通道冗余回退。
+**默认状态**：未安装的项默认「安装」，已安装的项默认「跳过」——不会动你已有的东西。界面底部显示「安装/重装 N 项，卸载 M 项」。已安装的依赖可以用空格切到「重装」或「卸载」，真正实现三态管理。
 
 ### 进度条
 
@@ -64,15 +64,18 @@ pwsh -File ./install.ps1
 | 参数 | 作用 |
 | --- | --- |
 | `-Theme <名称>` | 指定 oh-my-posh 主题，默认 `neko.omp.json` |
-| `-DryRun` | 只预览操作，不安装、不写文件、不改 PATH；跳过 TUI，默认全选 |
+| `-DryRun` | 只预览操作，不安装、不写文件、不改 PATH；跳过 TUI，未装项默认安装、已装项默认跳过 |
 | `-SkipPwshPrompt` | 跳过 PowerShell 7 安装/更新询问 |
-| `-NoTui` | 不使用 TUI，默认全选全部依赖（适合脚本化调用） |
+| `-NoTui` | 不使用 TUI，使用默认选择（适合脚本化调用） |
+| `-Elevate` | 需要时自动通过 UAC 申请管理员权限并重新运行 |
+| `-ForceAdmin` | 内部参数：提权后标记，避免重复提权 |
 
 示例：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Theme jandedobbeleer.omp.json
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Elevate
 ```
 
 ## 冗余与失败处理
@@ -81,18 +84,31 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Theme jandedobbeleer.omp
 
 | 依赖 | 尝试顺序 |
 | --- | --- |
-| PowerShell 7 | winget → 官方 MSI（GitHub 最新版，按 CPU 架构选择） → 手动安装指引 |
-| PowerShell 7 更新 | winget upgrade → 官方 MSI 覆盖安装 → winget install 重试 |
-| oh-my-posh | winget → 官方 install.ps1 → GitHub Release 解压并写入用户 PATH → 手动指引 |
+| PowerShell 7 安装 | winget → 兰州大学镜像 ZIP → GitHub 官方 ZIP 直链 → 手动指引 |
+| PowerShell 7 更新 | 自动检测安装方式；MSIX（商店版）winget 无法升级 → **询问**是否下载安装包、自动还是手动；MSI/可管理版走 winget upgrade → 镜像 ZIP 覆盖 |
+| oh-my-posh | winget → 官方 install.ps1 → GitHub Release（单文件 exe）→ 手动指引 |
 | Terminal-Icons | PSGallery `Install-Module` → 直接下载 nupkg 解压 → GitHub 源码解压 → 手动指引 |
 | WinGet.CommandNotFound | PSGallery `Install-Module` → nupkg 解压 → winget 安装 WinGet 客户端 → 手动指引 |
 
-所有自动方案都失败时，脚本会继续完成其余步骤，并在结尾列出需要手动处理的项目，不会静默跳过。
+**关于 PowerShell 7 更新**（重要）：
+- 微软从 7.6.0 起 winget 默认装 **MSIX**，从 7.7.0 起**取消 MSI 包**。MSIX 商店版无法通过 winget 升级（会出现退出码 `-1978335189` = "No applicable update found"）。
+- 脚本会检测安装方式（MSI/MSIX/ZIP/dotnet），MSIX 时明确提示并**询问**是否下载安装包更新，可选**自动安装**或**手动下载**（给出官网/GitHub/兰州大学镜像链接）。
+- 下载走国内镜像优先，绕过 GitHub API 限流（不用 API，直接拼 releases 直链）。
 
-另外：
+**管理员权限**：
+- 默认使用用户级安装（CurrentUser / 便携版），**无需管理员**。
+- 需要系统级操作时加 `-Elevate` 自动申请 UAC 提权，或手动以管理员身份运行。
+
+**安装后的环境配置**（均会**询问用户**确认）：
+- 是否将 PowerShell 7 加入**用户 PATH**（确保命令行可直接 `pwsh`）。
+- 是否设为 **Windows Terminal 默认终端**（影响 Win+X 菜单 / 开始菜单里打开的终端）。修改前自动备份 `settings.json`。
+- 是否在**开始菜单**创建/更新「PowerShell 7」快捷方式。
+
+其他说明：
 
 - 安装前会备份已有的 `Microsoft.PowerShell_profile.ps1`（带时间戳后缀）。
 - 写 `powershell.config.json` 时会保留文件里已有的其他配置项。
+- 变更 PATH / 默认终端后，脚本会提示「请重新打开终端」。
 - 终端字体需要 Nerd Font（主题图标依赖它），推荐 `JetBrains.JetBrainsMonoNF`，可自行用 winget 安装并在终端设置里选用。
 
 ## 上传到仓库
