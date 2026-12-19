@@ -57,7 +57,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 pwsh -File ./install.ps1
 ```
 
-非交互终端（如 CI、管道）中 TUI 会自动跳过，默认全选全部依赖。
+非交互终端（如 CI、管道）中 TUI 会自动跳过，使用默认选择：未装项安装、已装项跳过。
 
 ### 参数
 
@@ -135,3 +135,4 @@ git push -u origin main
 - `profile.ps1` — 实际的 PowerShell 7 profile 源文件
 - `README.md` — 本文档
 - `CHANGELOG.md` — 版本记录
+- `pwsh配置-AI提示词.md` — 自包含提示词：把正文整段发给另一台电脑的 AI Agent，即可在没有源文件夹的情况下复刻同一套配置（含逐字 profile、安装通道、验收清单）
