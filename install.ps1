@@ -7,6 +7,9 @@
     交互方式：以 TUI 多选框列出全部可安装项，支持上下键移动、空格勾选、
     A 全选、N 取消全选、Enter 确认、Esc 退出。双击「启动配置.cmd」可弹出终端窗口。
 
+    进度反馈：下载任务显示真实字节百分比进度条；静默命令（winget/msiexec）显示旋转指示器；
+    整体流程显示 [i/N] 阶段进度。非交互终端自动降级为普通文本输出。
+
     冗余策略：每个依赖都准备了多条安装通道，前一条失败会自动尝试下一条，
     全部失败时才提示手动处理，不会因为单一渠道（如 winget 源异常）而中断。
 
@@ -21,7 +24,7 @@
 .PARAMETER NoTui
     不使用 TUI，改为默认全选全部依赖（适合脚本化调用）。
 .NOTES
-    版本: 1.1.0
+    版本: 1.2.0
     用法: powershell -ExecutionPolicy Bypass -File .\install.ps1
           pwsh -File ./install.ps1
 #>
@@ -33,7 +36,7 @@ param(
     [switch]$NoTui
 )
 
-$Script:Version = '1.1.0'
+$Script:Version = '1.2.0'
 $ErrorActionPreference = 'Stop'
 $Script:Failed = @()
 
@@ -53,6 +56,112 @@ function Confirm-YesNo {
     $answer = Read-Host "    $Prompt $suffix"
     if ([string]::IsNullOrWhiteSpace($answer)) { return ($Default -eq 'Y') }
     return $answer.Trim().Substring(0, 1).ToUpper() -eq 'Y'
+}
+
+# ---------------- 进度条 ----------------
+# 单行动画进度条：用 \r 回车到行首覆盖重绘，不换行。
+# 非交互终端（输出被重定向）自动降级为普通文本，避免污染日志。
+$script:ProgressEnabled = $true
+try {
+    $null = [Console]::CursorLeft
+} catch {
+    $script:ProgressEnabled = $false
+}
+
+function Write-Progress-Bar {
+    param(
+        [Parameter(Mandatory)][string]$Label,
+        [int]$Percent = -1,
+        [string]$Detail = ''
+    )
+
+    $barWidth = 24
+    if ($Percent -lt 0) {
+        # 不确定进度：旋转指示器
+        $frame = [int]([DateTime]::Now.Milliseconds / 125) % 4
+        $spinner = @('|', '/', '-', '\')
+        $bar = ' ' + $spinner[$frame] + ' '
+        $pctText = '  -- '
+    } else {
+        $filled = [int][Math]::Floor($barWidth * $Percent / 100.0)
+        $bar = ('█' * $filled) + ('-' * ($barWidth - $filled))
+        $pctText = ('{0,3}%' -f $Percent)
+    }
+
+    $line = "  $bar $pctText  $Label $Detail"
+
+    if ($script:ProgressEnabled) {
+        try {
+            Write-Host -NoNewline ("`r" + $line.PadRight(96))
+            return
+        } catch {
+            $script:ProgressEnabled = $false
+        }
+    }
+    Write-Host $line
+}
+
+function Complete-Progress-Bar {
+    # 结束进度行：补满 100% 并换行，恢复光标
+    if ($script:ProgressEnabled) {
+        try {
+            Write-Host -NoNewline ("`r" + (' ' * 96) + "`r")
+            return
+        } catch {}
+    }
+}
+
+function Invoke-DownloadWithProgress {
+    param(
+        [Parameter(Mandatory)][string]$Uri,
+        [Parameter(Mandatory)][string]$OutFile,
+        [string]$Label = '下载中'
+    )
+    if ($DryRun) {
+        Write-Tip "DryRun: 下载 $Uri -> $OutFile"
+        return
+    }
+
+    # 用 HttpWebRequest 流式读取，实时计算字节百分比
+    $request = [System.Net.HttpWebRequest]::Create($Uri)
+    $request.UserAgent = 'pwsh-profile-bootstrap'
+    $request.Timeout = 600000
+    $response = $null
+    try {
+        $response = $request.GetResponse()
+        $totalBytes = $response.ContentLength
+        $inputStream = $response.GetResponseStream()
+        $outputStream = [System.IO.File]::Create($OutFile)
+        try {
+            $buffer = New-Object byte[] 65536
+            $downloaded = [long]0
+            $lastPct = -1
+            while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $outputStream.Write($buffer, 0, $read)
+                $downloaded += $read
+                if ($totalBytes -gt 0) {
+                    $pct = [int][Math]::Min(100, [Math]::Floor($downloaded * 100.0 / $totalBytes))
+                    if ($pct -ne $lastPct) {
+                        $mb = '{0:N1}/{1:N1} MB' -f ($downloaded / 1MB), ($totalBytes / 1MB)
+                        Write-Progress-Bar -Label $Label -Percent $pct -Detail $mb
+                        $lastPct = $pct
+                    }
+                } else {
+                    $mb = '{0:N1} MB' -f ($downloaded / 1MB)
+                    Write-Progress-Bar -Label $Label -Percent -1 -Detail $mb
+                }
+            }
+        } finally {
+            $outputStream.Dispose()
+            $inputStream.Dispose()
+        }
+        if ($totalBytes -gt 0) {
+            Write-Progress-Bar -Label $Label -Percent 100 -Detail '完成'
+        }
+        Complete-Progress-Bar
+    } finally {
+        if ($null -ne $response) { $response.Dispose() }
+    }
 }
 
 # ---------------- TUI 多选框 ----------------
@@ -173,15 +282,31 @@ function Show-DependencySelector {
 
 # ---------------- 外部命令 / 多方案回退 ----------------
 function Invoke-Native {
-    param([string]$Exe, [string[]]$Arguments)
+    param(
+        [string]$Exe,
+        [string[]]$Arguments,
+        [string]$ProgressLabel = ''
+    )
     if ($DryRun) {
         Write-Tip "DryRun: $Exe $($Arguments -join ' ')"
         return
     }
+
+    # 静默命令（winget/msiexec）内部进度不可感知：
+    # 执行前显示不确定进度条 + 明确提示，完成后显示 100%，避免让用户以为卡死。
+    if ($ProgressLabel -and $script:ProgressEnabled) {
+        Write-Progress-Bar -Label $ProgressLabel -Percent -1 -Detail '正在执行，请稍候'
+    }
+
     $global:LASTEXITCODE = 0
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) {
         throw "命令失败（退出码 $LASTEXITCODE）: $Exe $($Arguments -join ' ')"
+    }
+
+    if ($ProgressLabel -and $script:ProgressEnabled) {
+        Write-Progress-Bar -Label $ProgressLabel -Percent 100 -Detail '完成'
+        Complete-Progress-Bar
     }
 }
 
@@ -249,8 +374,8 @@ function Install-PwshFromMsi {
     $asset = $release.assets | Where-Object { $_.name -match "^PowerShell-.*-win-$arch\.msi$" } | Select-Object -First 1
     if (-not $asset) { throw "GitHub 最新发布中未找到 $arch 架构的 MSI 安装包" }
     $msi = Join-Path $env:TEMP $asset.name
-    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $msi -UseBasicParsing -Headers $headers
-    Invoke-Native -Exe 'msiexec' -Arguments @('/i', $msi, '/qn', '/norestart')
+    Invoke-DownloadWithProgress -Uri $asset.browser_download_url -OutFile $msi -Label '下载 PowerShell 7 安装包'
+    Invoke-Native -Exe 'msiexec' -Arguments @('/i', $msi, '/qn', '/norestart') -ProgressLabel '安装 PowerShell 7（静默）'
 }
 
 function Get-PwshInstallStrategies {
@@ -262,7 +387,7 @@ function Get-PwshInstallStrategies {
                 Invoke-Native -Exe 'winget' -Arguments @(
                     'install', '--id', 'Microsoft.PowerShell', '-e', '--source', 'winget',
                     '--accept-package-agreements', '--accept-source-agreements', '--silent'
-                )
+                ) -ProgressLabel 'winget 安装 PowerShell 7'
             }
         },
         @{
@@ -288,7 +413,7 @@ function Get-PwshUpgradeStrategies {
                 Invoke-Native -Exe 'winget' -Arguments @(
                     'upgrade', '--id', 'Microsoft.PowerShell', '-e', '--source', 'winget',
                     '--accept-package-agreements', '--accept-source-agreements', '--silent'
-                )
+                ) -ProgressLabel 'winget 升级 PowerShell 7'
             }
         },
         @{
@@ -302,7 +427,7 @@ function Get-PwshUpgradeStrategies {
                 Invoke-Native -Exe 'winget' -Arguments @(
                     'install', '--id', 'Microsoft.PowerShell', '-e', '--source', 'winget',
                     '--accept-package-agreements', '--accept-source-agreements', '--silent'
-                )
+                ) -ProgressLabel 'winget 安装 PowerShell 7（重试）'
             }
         }
     )
@@ -314,7 +439,7 @@ function Install-OhMyPoshFromGitHub {
     $zipName = if ($arch -eq 'arm64') { 'oh-my-posh-windows-arm64.zip' } else { 'oh-my-posh-windows-amd64.zip' }
     $url = "https://github.com/JanDeDobbeleer/oh-my-posh/releases/latest/download/$zipName"
     $zip = Join-Path $env:TEMP $zipName
-    Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+    Invoke-DownloadWithProgress -Uri $url -OutFile $zip -Label '下载 oh-my-posh'
 
     $bin = Join-Path $env:LOCALAPPDATA 'Programs\oh-my-posh\bin'
     if (-not (Test-Path -LiteralPath $bin)) {
@@ -339,7 +464,7 @@ function Get-OhMyPoshStrategies {
                 Invoke-Native -Exe 'winget' -Arguments @(
                     'install', '--id', 'JanDeDobbeleer.OhMyPosh', '-e', '--source', 'winget',
                     '--accept-package-agreements', '--accept-source-agreements', '--silent'
-                )
+                ) -ProgressLabel 'winget 安装 oh-my-posh'
             }
         },
         @{
@@ -371,7 +496,7 @@ function Install-ModuleFromNupkg {
         New-Item -ItemType Directory -Path $dest -Force | Out-Null
     }
     $nupkg = Join-Path $env:TEMP "$Name.nupkg"
-    Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$Name" -OutFile $nupkg -UseBasicParsing
+    Invoke-DownloadWithProgress -Uri "https://www.powershellgallery.com/api/v2/package/$Name" -OutFile $nupkg -Label "下载模块 $Name"
 
     $extract = Join-Path $env:TEMP ("nupkg-" + [guid]::NewGuid().ToString('N'))
     Expand-Archive -LiteralPath $nupkg -DestinationPath $extract -Force
@@ -409,7 +534,7 @@ function Get-ModuleStrategies {
                 Invoke-Native -Exe 'winget' -Arguments @(
                     'install', '--id', 'Microsoft.WinGet.Client', '-e', '--source', 'winget',
                     '--accept-package-agreements', '--accept-source-agreements', '--silent'
-                )
+                ) -ProgressLabel 'winget 安装 WinGet 客户端'
             }.GetNewClosure()
         }
     } else {
@@ -417,7 +542,7 @@ function Get-ModuleStrategies {
             Name = 'GitHub 源码解压安装'
             Script = {
                 $zip = Join-Path $env:TEMP 'Terminal-Icons-main.zip'
-                Invoke-WebRequest -Uri 'https://github.com/devblackops/Terminal-Icons/archive/refs/heads/main.zip' -OutFile $zip -UseBasicParsing
+                Invoke-DownloadWithProgress -Uri 'https://github.com/devblackops/Terminal-Icons/archive/refs/heads/main.zip' -OutFile $zip -Label '下载 Terminal-Icons 源码'
                 $extract = Join-Path $env:TEMP ("ti-" + [guid]::NewGuid().ToString('N'))
                 Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
                 $src = Join-Path $extract 'Terminal-Icons-main'
@@ -541,9 +666,21 @@ if ($DryRun -or $NoTui) {
 $do = @{}
 foreach ($selectedKey in $selectedKeys) { $do[$selectedKey] = $true }
 
+# 整体阶段进度：N = 勾选的项数
+$script:StageTotal = @($selectedKeys).Count
+$script:StageIndex = 0
+function Write-Stage {
+    param([string]$Msg)
+    $script:StageIndex++
+    $pct = if ($script:StageTotal -gt 0) { [int](($script:StageIndex - 1) * 100 / $script:StageTotal) } else { 0 }
+    Write-Host "`n==> [$script:StageIndex/$script:StageTotal] $Msg" -ForegroundColor Cyan
+    Write-Progress-Bar -Label "总进度 $script:StageIndex/$script:StageTotal" -Percent $pct -Detail $Msg
+    Complete-Progress-Bar
+}
+
 # 1. PowerShell 7
 if ($do['pwsh']) {
-    Write-Step '检查 PowerShell 7'
+    Write-Stage '检查 PowerShell 7'
     if ($pwshExe) {
         Write-Ok "已安装 PowerShell 7 ($pwshVersion)  [$pwshExe]"
         if (-not $SkipPwshPrompt) {
@@ -567,7 +704,7 @@ if ($do['pwsh']) {
 
 # 2. oh-my-posh
 if ($do['omp']) {
-    Write-Step '检查 oh-my-posh'
+    Write-Stage '检查 oh-my-posh'
     if ($ompInstalled) {
         Write-Ok "已安装 oh-my-posh ($ompVersion)"
     } else {
@@ -588,7 +725,7 @@ if ($do['omp']) {
 
 # 3. PowerShell 模块
 if ($do['ti']) {
-    Write-Step '检查模块 Terminal-Icons'
+    Write-Stage '检查模块 Terminal-Icons'
     if ($tiInstalled) {
         Write-Ok '模块 Terminal-Icons 已安装'
     } else {
@@ -596,7 +733,7 @@ if ($do['ti']) {
     }
 }
 if ($do['cnf']) {
-    Write-Step '检查模块 Microsoft.WinGet.CommandNotFound'
+    Write-Stage '检查模块 Microsoft.WinGet.CommandNotFound'
     if ($cnfInstalled) {
         Write-Ok '模块 Microsoft.WinGet.CommandNotFound 已安装'
     } else {
@@ -606,7 +743,7 @@ if ($do['cnf']) {
 
 # 4. 部署 profile
 if ($do['profile']) {
-    Write-Step '部署 profile'
+    Write-Stage '部署 profile'
     if (-not (Test-Path -LiteralPath $docRoot) -and -not $DryRun) {
         New-Item -ItemType Directory -Path $docRoot -Force | Out-Null
     }
@@ -633,7 +770,7 @@ if ($do['profile']) {
 
 # 5. ExecutionPolicy
 if ($do['execpolicy']) {
-    Write-Step '写入 powershell.config.json'
+    Write-Stage '写入 powershell.config.json'
     $config = @{ 'Microsoft.PowerShell:ExecutionPolicy' = 'RemoteSigned' }
     if (Test-Path -LiteralPath $configPath) {
         try {
@@ -656,6 +793,10 @@ if ($do['execpolicy']) {
 }
 
 # ---------------- 汇总 ----------------
+if ($script:StageTotal -gt 0) {
+    Write-Progress-Bar -Label '全部完成' -Percent 100 -Detail "$script:StageTotal/$script:StageTotal 项"
+    Complete-Progress-Bar
+}
 Write-Host "`n---------------- 配置汇总 ----------------" -ForegroundColor Magenta
 if ($Script:Failed.Count -eq 0) {
     Write-Host '所选步骤已完成。重新打开 PowerShell 7 终端即可生效。' -ForegroundColor Green
