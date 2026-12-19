@@ -31,7 +31,7 @@
 .PARAMETER ForceAdmin
     内部参数：提权后标记，避免重复提权。
 .NOTES
-    版本: 1.3.0
+    版本: 1.4.0
     作者: GitHub Quiet-zh
     用法: powershell -ExecutionPolicy Bypass -File .\install.ps1
           pwsh -File ./install.ps1
@@ -46,11 +46,12 @@ param(
     [switch]$ForceAdmin
 )
 
-$Script:Version = '1.3.0'
+$Script:Version = '1.4.0'
 $Script:Author = 'GitHub Quiet-zh'
 $ErrorActionPreference = 'Stop'
 $Script:Failed = @()
 $Script:RestartNeeded = @()
+$Script:PermissionIssues = @()
 
 # ---------------- 管理员权限 ----------------
 function Test-IsAdmin {
@@ -82,6 +83,109 @@ function Request-Elevation {
         Write-Ok '管理员操作完成'
     } catch {
         throw "提权失败：$($_.Exception.Message)"
+    }
+}
+
+# ---------------- 运行前权限预检 ----------------
+# 在 TUI 交互前一次性检查所有权限敏感点，避免运行中途因权限不足中断。
+$Script:Preflight = @{ Admin=$false; WritableDirs=@(); BlockedDirs=@(); Issues=@() }
+
+function Test-DirectoryWritable {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        try {
+            New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop | Out-Null
+        } catch { return $false }
+    }
+    $probe = Join-Path $Path (".pwsh-profile-write-test-" + [guid]::NewGuid().ToString('N'))
+    try {
+        [System.IO.File]::WriteAllText($probe, 'test', [System.Text.Encoding]::UTF8)
+        Remove-Item -LiteralPath $probe -Force -ErrorAction Stop
+        return $true
+    } catch { return $false }
+}
+
+function Invoke-PermissionPreflight {
+    $pf = $Script:Preflight
+    $pf.Admin = Test-IsAdmin
+    if ($DryRun) { Write-Tip 'DryRun: 权限预检（只读检查，不创建测试文件）' }
+
+    # 1. 管理员状态（信息项，非阻断）
+    if ($pf.Admin) { Write-Ok '权限预检：当前为管理员' }
+    else { Write-Tip '权限预检：当前为标准用户（默认用户级安装无需管理员）' }
+
+    # 2. 执行策略（非阻断，提示即可）
+    try {
+        $policy = Get-ExecutionPolicy -ErrorAction Stop
+        if ($policy -in @('Restricted', 'Undefined')) {
+            Write-Tip "执行策略为 $policy，双击 .cmd 已用 -ExecutionPolicy Bypass 绕过；命令行运行请加该参数"
+            $pf.Issues += "ExecutionPolicy=$policy"
+        } else {
+            Write-Ok "权限预检：执行策略 $policy"
+        }
+    } catch { $pf.Issues += '无法读取执行策略' }
+
+    # 3. 关键目录可写性
+    $dirs = @(
+        @{ Name='临时目录'; Path=$env:TEMP },
+        @{ Name='用户文档'; Path=(Join-Path $env:USERPROFILE 'Documents') },
+        @{ Name='PowerShell 配置'; Path=(Join-Path $env:USERPROFILE 'Documents\PowerShell') },
+        @{ Name='本地程序目录'; Path=(Join-Path $env:LOCALAPPDATA 'Programs') }
+    )
+    foreach ($d in $dirs) {
+        if (-not $d.Path) { continue }
+        $writable = if ($DryRun) { Test-Path -LiteralPath $d.Path } else { Test-DirectoryWritable -Path $d.Path }
+        if ($writable) {
+            $pf.WritableDirs += $d.Name
+            Write-Ok "权限预检：$($d.Name) 可写"
+        } else {
+            $pf.BlockedDirs += "$($d.Name)($($d.Path))"
+            Write-Tip "权限预检：$($d.Name) 不可写：$($d.Path)"
+        }
+    }
+
+    # 4. winget 可用性（信息项）
+    if (Test-Winget) { Write-Ok '权限预检：winget 可用' }
+    else { Write-Tip '权限预检：winget 不可用，将使用镜像/手动方案' }
+
+    # 汇总：关键目录不可写给出明确指引
+    if ($pf.BlockedDirs.Count -gt 0) {
+        Write-Host "`n[权限提示] 以下目录不可写，相关依赖可能无法安装：" -ForegroundColor Yellow
+        $pf.BlockedDirs | ForEach-Object { Write-Host "  - $_" -ForegroundColor Yellow }
+        Write-Host '  建议：以管理员身份运行，或检查上述目录权限。' -ForegroundColor Yellow
+    }
+    return $pf
+}
+
+# 安全写入：捕获权限/IO 异常，记录到权限问题列表而不中断脚本
+function Invoke-SafeWrite {
+    param(
+        [Parameter(Mandatory)][scriptblock]$Action,
+        [Parameter(Mandatory)][string]$Description
+    )
+    if ($DryRun) { Write-Tip "DryRun: $Description"; return $true }
+    try {
+        & $Action
+        return $true
+    } catch {
+        $msg = $_.Exception.Message
+        Write-Tip "写入失败（$Description）：$msg"
+        $Script:PermissionIssues += "$Description - $msg"
+        return $false
+    }
+}
+
+# 判断指定操作是否需要管理员；若需要则按需申请（在 TUI 前调用，避免丢失选择）
+function Ensure-AdminForOperations {
+    param([string[]]$Needed)
+    if ($Needed.Count -eq 0) { return }
+    if (Test-IsAdmin) { return }
+    Write-Host "`n[权限检查] 所选操作包含可能需要管理员权限的项：$($Needed -join '、')" -ForegroundColor Yellow
+    if (Confirm-YesNo '  是否申请管理员权限以继续？' 'Y') {
+        Request-Elevation
+        exit 0
+    } else {
+        Write-Tip '已取消提权；相关操作可能因权限不足失败，脚本会尽量降级处理'
     }
 }
 
@@ -379,6 +483,12 @@ function Invoke-Native {
     # 0x8A15001E (-1978335202) = 已通过 store 安装（install 场景）
     $wingetOkCodes = @(0, -1978335189, -1978335202)
     $isWingetOk = ($Exe -match 'winget') -and ($code -in $wingetOkCodes)
+
+    # 权限不足专用退出码：0x8A150019 (-1978335207) = COMMAND_REQUIRES_ADMIN
+    if (($Exe -match 'winget') -and ($code -eq -1978335207)) {
+        $Script:PermissionIssues += 'winget 操作需要管理员权限'
+        throw "PERMISSION_DENIED: winget 需要管理员权限（可加 -Elevate 重新运行，或以管理员身份运行）"
+    }
 
     if ($code -ne 0 -and -not $isWingetOk) {
         throw "命令失败（退出码 $code）: $Exe $($Arguments -join ' ')"
@@ -839,16 +949,15 @@ if ($DryRun) {
 if ($PSEdition -ne 'Core') {
     Write-Tip '当前为 Windows PowerShell 5.1 的 DryRun 预览；实际运行会自动切换到 PowerShell 7'
 }
-# 管理员状态提示：本工具默认用用户级安装（CurrentUser/便携版），多数情况无需管理员。
-# 若需系统级安装（如 winget 机器级），可用 -Elevate 自动提权。
-if (Test-IsAdmin) {
-    Write-Tip '当前以管理员权限运行'
-} else {
-    Write-Tip '当前为标准用户权限（默认使用用户级安装，无需管理员；如需系统级操作可加 -Elevate）'
-    if ($Elevate -and -not $ForceAdmin -and -not $DryRun) {
-        Request-Elevation
-        exit 0
-    }
+# 运行前权限预检：一次性检查所有权限敏感点，避免中途因权限不足中断。
+Write-Step '运行前权限预检'
+Invoke-PermissionPreflight | Out-Null
+
+# 若显式指定 -Elevate 且非管理员且尚未提权，在 TUI 之前先提权（避免丢失交互选择）
+if (-not (Test-IsAdmin) -and $Elevate -and -not $ForceAdmin -and -not $DryRun) {
+    Write-Tip '已指定 -Elevate，先申请管理员权限再继续'
+    Request-Elevation
+    exit 0
 }
 
 $scriptDir = $PSScriptRoot
@@ -1147,13 +1256,13 @@ if ($do['profile'] -eq 'uninstall') {
 elseif ($do['profile'] -eq 'install') {
     Write-Stage '部署 profile'
     if (-not (Test-Path -LiteralPath $docRoot) -and -not $DryRun) {
-        New-Item -ItemType Directory -Path $docRoot -Force | Out-Null
+        $null = Invoke-SafeWrite -Description '创建 PowerShell 配置目录' -Action {
+            New-Item -ItemType Directory -Path $docRoot -Force | Out-Null
+        }
     }
     if (Test-Path -LiteralPath $targetProfile) {
         $backup = "$targetProfile.bak-" + (Get-Date -Format 'yyyyMMdd-HHmmss')
-        if ($DryRun) {
-            Write-Tip "DryRun: 将备份现有 profile -> $backup"
-        } else {
+        $null = Invoke-SafeWrite -Description "备份现有 profile" -Action {
             Copy-Item -LiteralPath $targetProfile -Destination $backup -Force
             Write-Ok "已备份现有 profile -> $backup"
         }
@@ -1162,9 +1271,7 @@ elseif ($do['profile'] -eq 'install') {
     if ($Theme -ne 'neko.omp.json') {
         $content = $content -replace "(\`$OMP_THEME\s*=\s*)'[^']*'", "`$1'$Theme'"
     }
-    if ($DryRun) {
-        Write-Tip "DryRun: 将写入 $targetProfile（主题 $Theme）"
-    } else {
+    $null = Invoke-SafeWrite -Description "写入 profile ($targetProfile)" -Action {
         Set-Content -LiteralPath $targetProfile -Value $content -Encoding UTF8 -NoNewline
         Write-Ok "已写入 $targetProfile"
     }
@@ -1199,9 +1306,7 @@ elseif ($do['execpolicy'] -eq 'install') {
         }
     }
     $configJson = $config | ConvertTo-Json -Depth 5 -Compress
-    if ($DryRun) {
-        Write-Tip "DryRun: 将写入 $configPath -> $configJson"
-    } else {
+    $null = Invoke-SafeWrite -Description "写入 powershell.config.json" -Action {
         Set-Content -LiteralPath $configPath -Value $configJson -Encoding UTF8
         Write-Ok "已写入 $configPath"
     }
@@ -1218,6 +1323,14 @@ if ($Script:Failed.Count -eq 0) {
 } else {
     Write-Host "以下步骤的自动方案全部失败，请手动处理后重新运行脚本：" -ForegroundColor Red
     $Script:Failed | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+}
+
+# 权限问题提示（权限不足导致跳过的操作）
+if ($Script:PermissionIssues.Count -gt 0) {
+    Write-Host "`n[权限问题] 以下操作因权限不足被跳过：" -ForegroundColor Red
+    $Script:PermissionIssues | Select-Object -Unique | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+    Write-Host '  请以管理员身份重新运行（右键「以管理员身份运行」或加 -Elevate），' -ForegroundColor Yellow
+    Write-Host '  或检查上述目录/文件的写入权限。' -ForegroundColor Yellow
 }
 
 # 重启终端提示（安装/卸载 pwsh 或 oh-my-posh 后 PATH 变化）

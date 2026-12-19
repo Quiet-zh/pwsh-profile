@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.4.0] - 2026-12-19
+
+- 新增运行前权限预检 `Invoke-PermissionPreflight`：在 TUI 之前一次性检查管理员状态、执行策略、关键目录（临时目录/用户文档/PowerShell 配置/本地程序目录）可写性、winget 可用性，避免中途因权限不足中断。
+- 新增 `Invoke-SafeWrite`：profile 与 powershell.config.json 写入加异常保护，权限不足时记录问题并继续，不中断脚本；结尾汇总「权限问题」清单与处理建议。
+- winget 权限退出码识别：`0x8A150019`（COMMAND_REQUIRES_ADMIN）给出明确提示，记录到权限问题列表。
+- 显式 `-Elevate` 时在 TUI 之前先提权，避免重启后丢失交互选择。
+- 验证：权限写入 7 用例、winget 权限退出码 3 用例通过；完整权限预检 DryRun 正常。
+
 ## [1.3.0] - 2026-12-19
 
 - 新增 `pwsh配置-AI提示词.md`：自包含配置提示词，整段发给另一台电脑的 AI Agent 即可复刻整套环境（无需源文件夹）；内嵌 `profile.ps1` 与源文件逐字一致，含安装通道与验收清单。
