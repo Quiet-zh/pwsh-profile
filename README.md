@@ -2,7 +2,7 @@
 
 把本机 PowerShell 7 的使用习惯打包成可移植配置，在新主机上一条命令完成部署。
 
-**版本：1.4.0** · 作者：GitHub Quiet-zh
+**版本：1.4.1** · 作者：GitHub Quiet-zh
 
 ## 包含什么
 
@@ -15,6 +15,14 @@
 | ExecutionPolicy | 通过 `powershell.config.json` 设为 `RemoteSigned`，保留已有键 |
 
 `profile.ps1` 是幂等的：依赖缺失时自动跳过对应功能，不会让终端启动时刷红字。
+
+## 运行效果预览
+
+![pwsh 运行效果](assets/pwsh-preview.png)
+
+本机 PowerShell 7 + oh-my-posh 33.4.2 + `neko.omp.json` 主题的实际终端效果：橙色猫猫提示符、右对齐的路径 / git 分支 / 时间，以及带文件图标的 `Get-ChildItem` 列表。
+
+> 图中文件图标用 emoji 示意；Terminal-Icons 的真实图标需要 Nerd Font（见下方字体说明）。
 
 ## 一键安装（推荐）
 
@@ -143,3 +151,4 @@ git push -u origin main
 - `README.md` — 本文档
 - `CHANGELOG.md` — 版本记录
 - `pwsh配置-AI提示词.md` — 自包含提示词：把正文整段发给另一台电脑的 AI Agent，即可在没有源文件夹的情况下复刻同一套配置（含逐字 profile、安装通道、验收清单）
+- `assets/pwsh-preview.png` — 运行效果预览图（README 顶部引用）
