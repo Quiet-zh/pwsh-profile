@@ -4,6 +4,9 @@
 .DESCRIPTION
     在新主机上运行本脚本即可复现本机 pwsh 配置。
 
+    交互方式：以 TUI 多选框列出全部可安装项，支持上下键移动、空格勾选、
+    A 全选、N 取消全选、Enter 确认、Esc 退出。双击「启动配置.cmd」可弹出终端窗口。
+
     冗余策略：每个依赖都准备了多条安装通道，前一条失败会自动尝试下一条，
     全部失败时才提示手动处理，不会因为单一渠道（如 winget 源异常）而中断。
 
@@ -12,11 +15,13 @@
 .PARAMETER Theme
     oh-my-posh 主题名，默认 neko.omp.json。
 .PARAMETER DryRun
-    只预览将要执行的操作，不安装、不写文件、不修改 PATH。
+    只预览将要执行的操作，不安装、不写文件、不修改 PATH；跳过 TUI，默认全选。
 .PARAMETER SkipPwshPrompt
     跳过 PowerShell 7 安装/更新询问。
+.PARAMETER NoTui
+    不使用 TUI，改为默认全选全部依赖（适合脚本化调用）。
 .NOTES
-    版本: 1.0.1
+    版本: 1.1.0
     用法: powershell -ExecutionPolicy Bypass -File .\install.ps1
           pwsh -File ./install.ps1
 #>
@@ -24,10 +29,11 @@
 param(
     [string]$Theme = 'neko.omp.json',
     [switch]$DryRun,
-    [switch]$SkipPwshPrompt
+    [switch]$SkipPwshPrompt,
+    [switch]$NoTui
 )
 
-$Script:Version = '1.0.1'
+$Script:Version = '1.1.0'
 $ErrorActionPreference = 'Stop'
 $Script:Failed = @()
 
@@ -47,6 +53,122 @@ function Confirm-YesNo {
     $answer = Read-Host "    $Prompt $suffix"
     if ([string]::IsNullOrWhiteSpace($answer)) { return ($Default -eq 'Y') }
     return $answer.Trim().Substring(0, 1).ToUpper() -eq 'Y'
+}
+
+# ---------------- TUI 多选框 ----------------
+# 把 Console 操作抽象成函数，便于在非交互环境测试键盘逻辑
+function Clear-Tui { [Console]::Clear() }
+function Read-TuiKey { return [Console]::ReadKey($true) }
+function Set-TuiCursor { param([bool]$Visible) [Console]::CursorVisible = $Visible }
+
+function Get-DisplayWidth {
+    param([string]$Text)
+    $w = 0
+    foreach ($ch in $Text.ToCharArray()) {
+        $w += if ([int][char]$ch -gt 127) { 2 } else { 1 }
+    }
+    return $w
+}
+
+function Format-Display {
+    param([string]$Text, [int]$Width)
+    $current = 0
+    $result = ''
+    foreach ($ch in $Text.ToCharArray()) {
+        $charWidth = if ([int][char]$ch -gt 127) { 2 } else { 1 }
+        if ($current + $charWidth -gt ($Width - 1)) { break }
+        $result += $ch
+        $current += $charWidth
+    }
+    return $result + (' ' * ($Width - $current))
+}
+
+function Draw-Selector {
+    param(
+        [object[]]$Items,
+        [int]$Index,
+        [hashtable]$Checked,
+        [string]$Version
+    )
+
+    $W = 70
+    $border = '+' + ('-' * ($W - 2)) + '+'
+    Clear-Tui
+    Write-Host $border -ForegroundColor DarkCyan
+    Write-Host ('| ' + (Format-Display "pwsh-profile 一键配置 v$Version" ($W - 4)) + ' |') -ForegroundColor Magenta
+    Write-Host $border -ForegroundColor DarkCyan
+    Write-Host ('| ' + (Format-Display '[↑↓] 移动   [空格] 勾选/取消   [A] 全选   [N] 取消全选   [Enter] 确认   [Esc] 退出' ($W - 4)) + ' |') -ForegroundColor DarkGray
+    Write-Host $border -ForegroundColor DarkCyan
+
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        $item = $Items[$i]
+        $mark = if ($Checked[$item.Key]) { '[✓]' } else { '[ ]' }
+        $pointer = if ($i -eq $Index) { '>' } else { ' ' }
+        $line = "$pointer $mark " + (Format-Display $item.Name 20) + (Format-Display $item.Status 39)
+        $color = if ($i -eq $Index) { 'Cyan' } else { 'Gray' }
+        Write-Host ('| ' + $line + ' |') -ForegroundColor $color
+    }
+
+    Write-Host $border -ForegroundColor DarkCyan
+    $count = @($Items | Where-Object { $Checked[$_.Key] }).Count
+    Write-Host ('| ' + (Format-Display "已选 $count / $($Items.Count) 项，按 Enter 开始安装" ($W - 4)) + ' |') -ForegroundColor Yellow
+    Write-Host $border -ForegroundColor DarkCyan
+}
+
+function Show-DependencySelector {
+    param([object[]]$Items, [string]$Version)
+
+    $checked = @{}
+    foreach ($item in $Items) { $checked[$item.Key] = $true }
+    $index = 0
+
+    if (-not [Environment]::UserInteractive) {
+        Write-Tip '非交互环境：跳过 TUI，默认全选全部依赖'
+        return @($Items | ForEach-Object { $_.Key })
+    }
+
+    try {
+        Set-TuiCursor -Visible $false
+    } catch {
+        Write-Tip '当前终端不支持隐藏光标：跳过 TUI，默认全选'
+        return @($Items | ForEach-Object { $_.Key })
+    }
+
+    try {
+        while ($true) {
+            Draw-Selector -Items $Items -Index $index -Checked $checked -Version $Version
+            $key = Read-TuiKey
+            switch ($key.Key.ToString()) {
+                'UpArrow' {
+                    $index = if ($index -le 0) { $Items.Count - 1 } else { $index - 1 }
+                }
+                'DownArrow' {
+                    $index = if ($index -ge $Items.Count - 1) { 0 } else { $index + 1 }
+                }
+                'Spacebar' {
+                    $keyName = $Items[$index].Key
+                    $checked[$keyName] = -not $checked[$keyName]
+                }
+                'A' {
+                    foreach ($item in $Items) { $checked[$item.Key] = $true }
+                }
+                'N' {
+                    foreach ($item in $Items) { $checked[$item.Key] = $false }
+                }
+                'Enter' {
+                    return @($Items | Where-Object { $Checked[$_.Key] } | ForEach-Object { $_.Key })
+                }
+                'Escape' {
+                    return $null
+                }
+            }
+        }
+    } catch {
+        Write-Tip "TUI 交互中断（$($_.Exception.Message)），已取消配置"
+        return $null
+    } finally {
+        try { Set-TuiCursor -Visible $true } catch {}
+    }
 }
 
 # ---------------- 外部命令 / 多方案回退 ----------------
@@ -201,7 +323,6 @@ function Install-OhMyPoshFromGitHub {
     Expand-Archive -LiteralPath $zip -DestinationPath $bin -Force
     $env:PATH = "$env:PATH;$bin"
 
-    # 持久化到用户 PATH，保证新终端可用
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if ($userPath -notlike "*$bin*") {
         [Environment]::SetEnvironmentVariable('Path', "$userPath;$bin", 'User')
@@ -252,7 +373,6 @@ function Install-ModuleFromNupkg {
     $nupkg = Join-Path $env:TEMP "$Name.nupkg"
     Invoke-WebRequest -Uri "https://www.powershellgallery.com/api/v2/package/$Name" -OutFile $nupkg -UseBasicParsing
 
-    # 使用随机目录，避免清理/覆盖已有内容
     $extract = Join-Path $env:TEMP ("nupkg-" + [guid]::NewGuid().ToString('N'))
     Expand-Archive -LiteralPath $nupkg -DestinationPath $extract -Force
     Copy-Item -Path (Join-Path $extract '*') -Destination $dest -Recurse -Force
@@ -261,7 +381,6 @@ function Install-ModuleFromNupkg {
 function Get-ModuleStrategies {
     param([string]$Name)
 
-    # 用 GetNewClosure 固定 $Name，避免 scriptblock 在回退执行器里取不到外层变量
     $strategies = @(
         @{
             Name = 'PSGallery Install-Module'
@@ -283,7 +402,6 @@ function Get-ModuleStrategies {
     )
 
     if ($Name -eq 'Microsoft.WinGet.CommandNotFound') {
-        # 该模块随 WinGet 客户端分发，PSGallery 上不一定存在
         $strategies += @{
             Name = 'winget 安装 WinGet 客户端（附带 CommandNotFound 模块）'
             Script = {
@@ -338,6 +456,7 @@ if ($PSEdition -ne 'Core' -and -not $DryRun) {
         $passThru = @()
         if ($Theme -ne 'neko.omp.json') { $passThru += @('-Theme', $Theme) }
         if ($SkipPwshPrompt) { $passThru += '-SkipPwshPrompt' }
+        if ($NoTui) { $passThru += '-NoTui' }
         & $exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $MyInvocation.MyCommand.Path @passThru
         exit $LASTEXITCODE
     }
@@ -360,115 +479,186 @@ if (-not (Test-Path -LiteralPath $profileSource)) {
     throw "找不到 profile.ps1，请确保它与 install.ps1 位于同一目录：$scriptDir"
 }
 
-# 1. PowerShell 7：询问安装/更新
-Write-Step '检查 PowerShell 7'
+# 收集当前状态，供 TUI 展示
 $pwshExe = Get-PwshExe
-if ($pwshExe) {
-    $version = Get-PwshVersion
-    Write-Ok "已安装 PowerShell 7 ($version)  [$pwshExe]"
-    if (-not $SkipPwshPrompt) {
-        if (Confirm-YesNo '是否检查并更新 PowerShell 7？' 'N') {
-            $null = Invoke-WithFallback -Title '更新 PowerShell 7' -Strategies (Get-PwshUpgradeStrategies)
+$pwshVersion = Get-PwshVersion
+$ompInstalled = [bool](Get-Command oh-my-posh -ErrorAction SilentlyContinue)
+$ompVersion = if ($ompInstalled) { (& oh-my-posh --version 2>$null | Select-Object -First 1) } else { $null }
+$tiInstalled = [bool](Get-Module -ListAvailable -Name Terminal-Icons -ErrorAction SilentlyContinue)
+$cnfInstalled = [bool](Get-Module -ListAvailable -Name Microsoft.WinGet.CommandNotFound -ErrorAction SilentlyContinue)
+$docRoot = Join-Path $env:USERPROFILE 'Documents\PowerShell'
+$targetProfile = Join-Path $docRoot 'Microsoft.PowerShell_profile.ps1'
+$configPath = Join-Path $docRoot 'powershell.config.json'
+$currentPolicy = $null
+if (Test-Path -LiteralPath $configPath) {
+    try { $currentPolicy = (Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json).'Microsoft.PowerShell:ExecutionPolicy' } catch {}
+}
+
+$items = @(
+    @{
+        Key = 'pwsh'
+        Name = 'PowerShell 7'
+        Status = $(if ($pwshExe) { "已安装 $pwshVersion（可检查更新）" } else { '未安装，将安装' })
+    },
+    @{
+        Key = 'omp'
+        Name = 'oh-my-posh'
+        Status = $(if ($ompInstalled) { "已安装 $ompVersion（主题 $Theme）" } else { "未安装，将安装（主题 $Theme）" })
+    },
+    @{
+        Key = 'ti'
+        Name = 'Terminal-Icons'
+        Status = $(if ($tiInstalled) { '已安装' } else { '未安装，将安装' })
+    },
+    @{
+        Key = 'cnf'
+        Name = 'WinGet 命令提示'
+        Status = $(if ($cnfInstalled) { '已安装' } else { '未安装，将安装' })
+    },
+    @{
+        Key = 'profile'
+        Name = '部署 profile'
+        Status = '将写入用户 PowerShell 配置目录'
+    },
+    @{
+        Key = 'execpolicy'
+        Name = 'ExecutionPolicy'
+        Status = $(if ($currentPolicy) { "当前 $currentPolicy → 将设为 RemoteSigned" } else { '将设为 RemoteSigned' })
+    }
+)
+
+if ($DryRun -or $NoTui) {
+    $selectedKeys = @($items | ForEach-Object { $_.Key })
+    Write-Tip "$(if ($DryRun) { 'DryRun' } else { 'NoTui' }): 默认全选全部依赖"
+} else {
+    $selectedKeys = Show-DependencySelector -Items $items -Version $Script:Version
+    if ($null -eq $selectedKeys) {
+        Write-Host '已取消配置。' -ForegroundColor Yellow
+        exit 0
+    }
+}
+
+$do = @{}
+foreach ($selectedKey in $selectedKeys) { $do[$selectedKey] = $true }
+
+# 1. PowerShell 7
+if ($do['pwsh']) {
+    Write-Step '检查 PowerShell 7'
+    if ($pwshExe) {
+        Write-Ok "已安装 PowerShell 7 ($pwshVersion)  [$pwshExe]"
+        if (-not $SkipPwshPrompt) {
+            if (Confirm-YesNo '是否检查并更新 PowerShell 7？' 'N') {
+                $null = Invoke-WithFallback -Title '更新 PowerShell 7' -Strategies (Get-PwshUpgradeStrategies)
+            } else {
+                Write-Skip '按要求跳过更新'
+            }
         } else {
-            Write-Skip '按要求跳过更新'
+            Write-Skip '按参数要求跳过更新询问'
         }
     } else {
-        Write-Skip '按参数要求跳过更新询问'
-    }
-} else {
-    Write-Tip '未检测到 PowerShell 7'
-    if ($SkipPwshPrompt) {
-        Write-Skip '按参数要求跳过安装'
-    } elseif (Confirm-YesNo '是否安装 PowerShell 7？' 'Y') {
-        $null = Invoke-WithFallback -Title '安装 PowerShell 7' -Strategies (Get-PwshInstallStrategies)
+        Write-Tip '未检测到 PowerShell 7'
+        if ($SkipPwshPrompt) {
+            Write-Skip '按参数要求跳过安装'
+        } elseif (Confirm-YesNo '是否安装 PowerShell 7？' 'Y') {
+            $null = Invoke-WithFallback -Title '安装 PowerShell 7' -Strategies (Get-PwshInstallStrategies)
+        }
     }
 }
 
 # 2. oh-my-posh
-Write-Step '检查 oh-my-posh'
-if (Get-Command oh-my-posh -ErrorAction SilentlyContinue) {
-    $ompVersion = & oh-my-posh --version 2>$null
-    Write-Ok "已安装 oh-my-posh ($ompVersion)"
-} else {
-    $null = Invoke-WithFallback -Title '安装 oh-my-posh' -Strategies (Get-OhMyPoshStrategies)
-}
-
-# 3. 主题文件
-Write-Step "检查主题 '$Theme'"
-$themeDirs = @()
-if ($env:POSH_THEMES_PATH) { $themeDirs += $env:POSH_THEMES_PATH }
-$themeDirs += Join-Path $env:LOCALAPPDATA 'oh-my-posh\themes'
-$themeFile = $themeDirs | ForEach-Object { Join-Path $_ $Theme } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-if ($themeFile) {
-    Write-Ok "主题已就绪：$themeFile"
-} else {
-    Write-Tip "未找到主题 '$Theme'。新安装的 oh-my-posh 需重开终端才会设置 POSH_THEMES_PATH；也可在 https://ohmyposh.dev/docs/themes 挑选其他主题后用 -Theme 指定。"
-}
-
-# 4. PowerShell 模块
-foreach ($moduleName in @('Terminal-Icons', 'Microsoft.WinGet.CommandNotFound')) {
-    Write-Step "检查模块 $moduleName"
-    if (Get-Module -ListAvailable -Name $moduleName -ErrorAction SilentlyContinue) {
-        Write-Ok "模块 $moduleName 已安装"
+if ($do['omp']) {
+    Write-Step '检查 oh-my-posh'
+    if ($ompInstalled) {
+        Write-Ok "已安装 oh-my-posh ($ompVersion)"
     } else {
-        $null = Invoke-WithFallback -Title "安装模块 $moduleName" -Strategies (Get-ModuleStrategies -Name $moduleName)
+        $null = Invoke-WithFallback -Title '安装 oh-my-posh' -Strategies (Get-OhMyPoshStrategies)
+    }
+
+    Write-Step "检查主题 '$Theme'"
+    $themeDirs = @()
+    if ($env:POSH_THEMES_PATH) { $themeDirs += $env:POSH_THEMES_PATH }
+    $themeDirs += Join-Path $env:LOCALAPPDATA 'oh-my-posh\themes'
+    $themeFile = $themeDirs | ForEach-Object { Join-Path $_ $Theme } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($themeFile) {
+        Write-Ok "主题已就绪：$themeFile"
+    } else {
+        Write-Tip "未找到主题 '$Theme'。新安装的 oh-my-posh 需重开终端才会设置 POSH_THEMES_PATH；也可在 https://ohmyposh.dev/docs/themes 挑选其他主题后用 -Theme 指定。"
     }
 }
 
-# 5. 部署 profile（先备份）
-Write-Step '部署 profile'
-$docRoot = Join-Path $env:USERPROFILE 'Documents\PowerShell'
-$targetProfile = Join-Path $docRoot 'Microsoft.PowerShell_profile.ps1'
-if (-not (Test-Path -LiteralPath $docRoot) -and -not $DryRun) {
-    New-Item -ItemType Directory -Path $docRoot -Force | Out-Null
-}
-if (Test-Path -LiteralPath $targetProfile) {
-    $backup = "$targetProfile.bak-" + (Get-Date -Format 'yyyyMMdd-HHmmss')
-    if ($DryRun) {
-        Write-Tip "DryRun: 将备份现有 profile -> $backup"
+# 3. PowerShell 模块
+if ($do['ti']) {
+    Write-Step '检查模块 Terminal-Icons'
+    if ($tiInstalled) {
+        Write-Ok '模块 Terminal-Icons 已安装'
     } else {
-        Copy-Item -LiteralPath $targetProfile -Destination $backup -Force
-        Write-Ok "已备份现有 profile -> $backup"
+        $null = Invoke-WithFallback -Title '安装模块 Terminal-Icons' -Strategies (Get-ModuleStrategies -Name 'Terminal-Icons')
     }
 }
-$content = Get-Content -LiteralPath $profileSource -Raw -Encoding UTF8
-if ($Theme -ne 'neko.omp.json') {
-    $content = $content -replace "(\`$OMP_THEME\s*=\s*)'[^']*'", "`$1'$Theme'"
-}
-if ($DryRun) {
-    Write-Tip "DryRun: 将写入 $targetProfile（主题 $Theme）"
-} else {
-    Set-Content -LiteralPath $targetProfile -Value $content -Encoding UTF8 -NoNewline
-    Write-Ok "已写入 $targetProfile"
+if ($do['cnf']) {
+    Write-Step '检查模块 Microsoft.WinGet.CommandNotFound'
+    if ($cnfInstalled) {
+        Write-Ok '模块 Microsoft.WinGet.CommandNotFound 已安装'
+    } else {
+        $null = Invoke-WithFallback -Title '安装模块 Microsoft.WinGet.CommandNotFound' -Strategies (Get-ModuleStrategies -Name 'Microsoft.WinGet.CommandNotFound')
+    }
 }
 
-# 6. ExecutionPolicy 配置（保留已有键）
-Write-Step '写入 powershell.config.json'
-$configPath = Join-Path $docRoot 'powershell.config.json'
-$config = @{ 'Microsoft.PowerShell:ExecutionPolicy' = 'RemoteSigned' }
-if (Test-Path -LiteralPath $configPath) {
-    try {
-        $existing = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($prop in $existing.PSObject.Properties) {
-            $config[$prop.Name] = $prop.Value
+# 4. 部署 profile
+if ($do['profile']) {
+    Write-Step '部署 profile'
+    if (-not (Test-Path -LiteralPath $docRoot) -and -not $DryRun) {
+        New-Item -ItemType Directory -Path $docRoot -Force | Out-Null
+    }
+    if (Test-Path -LiteralPath $targetProfile) {
+        $backup = "$targetProfile.bak-" + (Get-Date -Format 'yyyyMMdd-HHmmss')
+        if ($DryRun) {
+            Write-Tip "DryRun: 将备份现有 profile -> $backup"
+        } else {
+            Copy-Item -LiteralPath $targetProfile -Destination $backup -Force
+            Write-Ok "已备份现有 profile -> $backup"
         }
-        $config['Microsoft.PowerShell:ExecutionPolicy'] = 'RemoteSigned'
-    } catch {
-        Write-Tip '原 powershell.config.json 无法解析，将仅写入执行策略配置'
+    }
+    $content = Get-Content -LiteralPath $profileSource -Raw -Encoding UTF8
+    if ($Theme -ne 'neko.omp.json') {
+        $content = $content -replace "(\`$OMP_THEME\s*=\s*)'[^']*'", "`$1'$Theme'"
+    }
+    if ($DryRun) {
+        Write-Tip "DryRun: 将写入 $targetProfile（主题 $Theme）"
+    } else {
+        Set-Content -LiteralPath $targetProfile -Value $content -Encoding UTF8 -NoNewline
+        Write-Ok "已写入 $targetProfile"
     }
 }
-$configJson = $config | ConvertTo-Json -Depth 5 -Compress
-if ($DryRun) {
-    Write-Tip "DryRun: 将写入 $configPath -> $configJson"
-} else {
-    Set-Content -LiteralPath $configPath -Value $configJson -Encoding UTF8
-    Write-Ok "已写入 $configPath"
+
+# 5. ExecutionPolicy
+if ($do['execpolicy']) {
+    Write-Step '写入 powershell.config.json'
+    $config = @{ 'Microsoft.PowerShell:ExecutionPolicy' = 'RemoteSigned' }
+    if (Test-Path -LiteralPath $configPath) {
+        try {
+            $existing = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($prop in $existing.PSObject.Properties) {
+                $config[$prop.Name] = $prop.Value
+            }
+            $config['Microsoft.PowerShell:ExecutionPolicy'] = 'RemoteSigned'
+        } catch {
+            Write-Tip '原 powershell.config.json 无法解析，将仅写入执行策略配置'
+        }
+    }
+    $configJson = $config | ConvertTo-Json -Depth 5 -Compress
+    if ($DryRun) {
+        Write-Tip "DryRun: 将写入 $configPath -> $configJson"
+    } else {
+        Set-Content -LiteralPath $configPath -Value $configJson -Encoding UTF8
+        Write-Ok "已写入 $configPath"
+    }
 }
 
 # ---------------- 汇总 ----------------
 Write-Host "`n---------------- 配置汇总 ----------------" -ForegroundColor Magenta
 if ($Script:Failed.Count -eq 0) {
-    Write-Host '全部步骤完成。重新打开 PowerShell 7 终端即可生效。' -ForegroundColor Green
+    Write-Host '所选步骤已完成。重新打开 PowerShell 7 终端即可生效。' -ForegroundColor Green
 } else {
     Write-Host "以下步骤的自动方案全部失败，请手动处理后重新运行脚本：" -ForegroundColor Red
     $Script:Failed | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
